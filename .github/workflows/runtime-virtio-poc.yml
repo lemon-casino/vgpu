@@ -34,7 +34,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            git diffutils make zstd tar
+            git diffutils make zstd tar bzip2
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-ninja
@@ -137,9 +137,11 @@ jobs:
           cp /ucrt64/bin/libvirglrenderer-1.dll "$bundle/qemu/bin/"
 
           # Copy x64 firmware, BIOS, ROMs, and keymaps; drop unused non-x86 EDK2 images.
-          if [[ -d "$staged_root/share" ]]; then
-            cp -r "$staged_root/share/." "$bundle/qemu/share/"
-          fi
+          bios_file="$(find "$staged_root" -name "bios-256k.bin" -print -quit)"
+          [[ -n "$bios_file" ]] || { echo "bios-256k.bin not found under $staged_root"; find "$staged_root" -maxdepth 3; exit 1; }
+          share_src="$(dirname "$bios_file")"
+          echo "Resolved QEMU share dir: $share_src"
+          cp -r "$share_src/." "$bundle/qemu/share/"
           rm -f "$bundle"/qemu/share/edk2-aarch64-*.fd \
                 "$bundle"/qemu/share/edk2-riscv64-*.fd \
                 "$bundle"/qemu/share/edk2-loongarch64-*.fd \
@@ -148,10 +150,10 @@ jobs:
                 "$bundle"/qemu/share/firmware/*-edk2-loongarch64.json
 
           # Walk PE import tables recursively and bundle every UCRT64 DLL.
-          python3 - "$bundle/qemu/bin" <<'PY'
+          # Note: UCRT64 python3 is native Windows Python, so pass mixed Windows paths via cygpath -m.
+          python3 - "$(cygpath -m "$bundle/qemu/bin")" "$(cygpath -m /ucrt64/bin)" <<'PY'
           import os, re, shutil, subprocess, sys
-          bin_dir = sys.argv[1]
-          ucrt_bin = "/ucrt64/bin"
+          bin_dir, ucrt_bin = sys.argv[1], sys.argv[2]
           ucrt_map = {f.lower(): os.path.join(ucrt_bin, f) for f in os.listdir(ucrt_bin) if f.lower().endswith(".dll")}
           queue = [os.path.join(bin_dir, f) for f in os.listdir(bin_dir) if f.lower().endswith((".exe", ".dll"))]
           seen = set()
@@ -181,7 +183,7 @@ jobs:
           strip --strip-debug "$bundle/qemu/bin/qemu-system-x86_64.exe" "$bundle/qemu/bin/qemu-img.exe"
 
           # Write minimal Phase 0 manifest.json.
-          python3 - "$bundle" "$short" "$GITHUB_SHA" "$VIRGL_REV" <<'PY'
+          python3 - "$(cygpath -m "$bundle")" "$short" "$GITHUB_SHA" "$VIRGL_REV" <<'PY'
           import hashlib, json, os, sys
           bundle, short, sha, virgl_rev = sys.argv[1:5]
           def sha256(p):
@@ -262,7 +264,7 @@ jobs:
           $disp = (& $qemu -display help) -join "`n"
           if ($LASTEXITCODE) { throw "qemu -display help failed ($LASTEXITCODE)" }
           Write-Host $disp
-          if ($disp -notmatch '(?m)^sdl$') { throw 'Missing SDL display backend' }
+          if ($disp -notmatch '(?m)^\s*sdl\s*$') { throw 'Missing SDL display backend' }
 
           Write-Host '=== Verify qemu-img create/info ==='
           $probeDisk = Join-Path $env:RUNNER_TEMP 'probe.qcow2'
