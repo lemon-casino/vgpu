@@ -3472,6 +3472,33 @@ void whpx_cpu_instance_init(CPUState *cs)
     }
 }
 
+bool whpx_cpu_target_realize(CPUState *cs, Error **errp)
+{
+    X86CPU *cpu = X86_CPU(cs);
+    CPUX86State *env = &cpu->env;
+
+    if (!host_cpu_realizefn(cs, errp)) {
+        return false;
+    }
+
+    /*
+     * WHPX maps guest physical addresses through host SLAT/EPT and rejects
+     * any GPA at or above 2^(host phys-bits). When phys-bits is left at its
+     * default (0 -> 40 on x86_64), clamp it to the host width on narrower
+     * CPUs (e.g. 36-bit/39-bit Intel) so OVMF does not place 64-bit PCI BARs
+     * beyond the host's addressable GPA ceiling.
+     */
+    if ((env->features[FEAT_8000_0001_EDX] & CPUID_EXT2_LM) &&
+        cpu->phys_bits == 0) {
+        uint32_t host_phys_bits = host_cpu_phys_bits();
+        if (host_phys_bits >= 32 && host_phys_bits < 40) {
+            cpu->phys_bits = host_phys_bits;
+        }
+    }
+
+    return true;
+}
+
 /*
  * Partition support
  */

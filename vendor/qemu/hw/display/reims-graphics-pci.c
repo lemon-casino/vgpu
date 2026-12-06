@@ -1773,17 +1773,37 @@ static unsigned reims_graphics_host_phys_bits(void)
 #endif
 }
 
+static uint64_t reims_graphics_pool_limit(uint64_t bits)
+{
+    uint64_t addr_space, quarter_limit, classic_limit;
+
+    if (bits < 32 || bits >= 64) {
+        return UINT64_MAX;
+    }
+    addr_space = 1ULL << bits;
+    /*
+     * Leave the top quarter for OVMF's dynamic 64-bit PCI window
+     * (PlatformDynamicMmioWindow), and at least 32 GiB below the physical
+     * address limit for OVMF's classic 32 GiB PCI64 aperture
+     * (PlatformGetFirstNonAddress aligns PcdPciMmio64Base up to 32 GiB).
+     * Without this headroom on 36-bit hosts (64 GiB PA), reserving a pool
+     * above 32 GiB writes etc/reserved-memory-end past 32 GiB and pushes
+     * OVMF's 64-bit BARs at or above 2^36, which WHPX/KVM cannot map.
+     */
+    quarter_limit = addr_space / 4 * 3;
+    classic_limit = addr_space > 32ULL * GiB ? addr_space - 32ULL * GiB : 0;
+    return MIN(quarter_limit, classic_limit);
+}
+
 /*
  * The guest physical addresses the machine can give the pool, *@room bytes
  * from *@base: on a PC machine (one whose PCI host bridge answers
  * pci-hole64-end, q35's and i440fx's), from the first 1 GiB past the RAM and
  * the bridge's default 64-bit window, which ends 32 GiB past the RAM before
- * any BAR is placed, to the top quarter of the guest's physical addresses,
- * where OVMF puts its own 64-bit window when it sizes it from them, and under
- * KVM and WHPX at most to the end of the host's physical addresses, which
- * they refuse to map past (a guest may have more bits than its host, with
- * QEMU's warning), in whole GiB. The library takes as much of it as the host
- * GPU's memory heaps hold, summed (rvg_graphics_device_pool_range), and
+ * any BAR is placed, to the limit leaving room for OVMF's 64-bit PCI window
+ * within both the guest's and (under KVM and WHPX) the host's physical
+ * addresses, in whole GiB. The library takes as much of it as the host GPU's
+ * memory heaps hold, summed (rvg_graphics_device_pool_range), and
  * reims_graphics_pool_reserve then reserves that. False, with no pool, on any
  * other machine or where nothing fits.
  */
@@ -1791,7 +1811,7 @@ static bool reims_graphics_pool_room(PCIDevice *dev, hwaddr *base,
                                      uint64_t *room)
 {
     Object *host = OBJECT(BUS(pci_device_root_bus(dev))->parent);
-    uint64_t start, limit, bits = 0, host_bits = 0;
+    uint64_t start, limit, host_limit, bits = 0, host_bits = 0;
     const char *whose = "guest's";
 
     if (target_aarch64() || !fw_cfg_find() ||
@@ -1803,12 +1823,13 @@ static bool reims_graphics_pool_room(PCIDevice *dev, hwaddr *base,
     if (first_cpu && object_property_find(OBJECT(first_cpu), "phys-bits")) {
         bits = object_property_get_uint(OBJECT(first_cpu), "phys-bits", NULL);
     }
-    limit = bits >= 32 && bits < 64 ? (1ULL << bits) / 4 * 3 : UINT64_MAX;
+    limit = reims_graphics_pool_limit(bits);
     if (kvm_enabled() || whpx_enabled()) {
         host_bits = reims_graphics_host_phys_bits();
     }
-    if (host_bits >= 32 && host_bits < 64 && (1ULL << host_bits) < limit) {
-        limit = 1ULL << host_bits;
+    host_limit = reims_graphics_pool_limit(host_bits);
+    if (host_limit < limit) {
+        limit = host_limit;
         bits = host_bits;
         whose = "host's";
     }

@@ -525,7 +525,9 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
         hr = whp_dispatch.WHvUnmapGpaRange(whpx->partition,
                 gva, size);
         if (FAILED(hr)) {
-            error_report("WHPX: failed to unmap GPA range");
+            error_report("WHPX: failed to unmap GPA range (gpa=0x%" PRIx64
+                         ", size=0x%" PRIx64 ", hr=0x%08lx)",
+                         (uint64_t)gva, (uint64_t)size, (unsigned long)hr);
             abort();
         }
         return;
@@ -543,7 +545,9 @@ static void whpx_set_phys_mem(MemoryRegionSection *section, bool add)
     hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
          mem, gva, size, flags);
     if (FAILED(hr)) {
-        error_report("WHPX: failed to map GPA range");
+        error_report("WHPX: failed to map GPA range (gpa=0x%" PRIx64
+                     ", size=0x%" PRIx64 ", hr=0x%08lx)",
+                     (uint64_t)gva, (uint64_t)size, (unsigned long)hr);
         abort();
     }
 }
@@ -704,6 +708,7 @@ static void whpx_cpu_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelCPUClass *acc = ACCEL_CPU_CLASS(oc);
 
+    acc->cpu_target_realize = whpx_cpu_target_realize;
     acc->cpu_instance_init = whpx_cpu_instance_init;
 }
 

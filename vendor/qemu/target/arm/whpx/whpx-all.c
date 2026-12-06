@@ -854,6 +854,11 @@ void whpx_cpu_instance_init(CPUState *cs)
 {
 }
 
+bool whpx_cpu_target_realize(CPUState *cs, Error **errp)
+{
+    return true;
+}
+
 void whpx_arch_accel_class_init(ObjectClass *oc)
 {
 }

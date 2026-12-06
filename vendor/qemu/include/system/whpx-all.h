@@ -10,6 +10,7 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level);
 void whpx_set_registers(CPUState *cpu, WHPXStateLevel level);
 int whpx_accel_init(AccelState *as, MachineState *ms);
 void whpx_cpu_instance_init(CPUState *cs);
+bool whpx_cpu_target_realize(CPUState *cs, Error **errp);
 HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions);
 void whpx_apply_breakpoints(
 struct whpx_breakpoint_collection *breakpoints,
