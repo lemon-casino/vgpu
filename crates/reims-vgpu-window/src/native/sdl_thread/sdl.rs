@@ -133,6 +133,16 @@ impl Input {
         self.0.focus_lost().held_changed
     }
 
+    /// The mouse left the window: whether the keyboard's grab and the title follow.
+    pub(crate) fn mouse_left(&mut self) -> bool {
+        self.0.mouse_left().held_changed
+    }
+
+    /// The mouse came back to the window: whether the keyboard's grab and the title follow.
+    pub(crate) fn mouse_entered(&mut self) -> bool {
+        self.0.mouse_entered().held_changed
+    }
+
     /// The compositor took the keyboard while the window keeps its focus (the module doc): every
     /// key and button held is lifted.
     #[cfg(target_os = "linux")]
@@ -154,7 +164,7 @@ impl Input {
 
     /// What the title ends with: the release chord while something holds
     /// ([`input::Input::title_suffix`]).
-    pub(crate) fn title_suffix(&self) -> &'static str {
+    pub(crate) fn title_suffix(&self) -> std::borrow::Cow<'static, str> {
         self.0.title_suffix()
     }
 
@@ -283,15 +293,37 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
         display.0
     );
     let callbacks = window.callbacks();
+    let settings = crate::env::settings();
+    let release_shortcut = settings
+        .release_keys
+        .as_deref()
+        .and_then(input::ReleaseShortcut::parse);
+    if release_shortcut.is_none()
+        && settings
+            .release_keys
+            .as_deref()
+            .is_some_and(|keys| !keys.trim().is_empty())
+    {
+        log::warn!(target: "reims_vgpu_window", "invalid input release shortcut; using the default");
+    }
+    log::info!(target: "reims_vgpu_window",
+        "input settings: release shortcut={}, release on mouse leave={}",
+        release_shortcut.as_ref().map_or("default", input::ReleaseShortcut::name),
+        settings.release_on_leave,
+    );
     Some(Opened {
         sdl,
         asked: size,
-        input: Input(input::Input::with_links(
-            callbacks
-                .as_ref()
-                .and_then(|callbacks| callbacks.beyond.clone()),
-            callbacks.and_then(|callbacks| callbacks.motion),
-        )),
+        input: Input(
+            input::Input::with_links(
+                callbacks
+                    .as_ref()
+                    .and_then(|callbacks| callbacks.beyond.clone()),
+                callbacks.and_then(|callbacks| callbacks.motion),
+            )
+            .with_release_shortcut(release_shortcut)
+            .with_release_on_leave(settings.release_on_leave),
+        ),
         state: State {
             display,
             #[cfg(target_os = "linux")]
