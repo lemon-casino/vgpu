@@ -275,6 +275,8 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
     unsafe {
         SDL_SetWindowMinimumSize(sdl, min.0, min.1);
         SDL_SetWindowPosition(sdl, centered, centered);
+        #[cfg(target_os = "windows")]
+        super::super::windows::apply_window_icon(sdl);
         if borderless {
             SDL_SetWindowFullscreen(sdl, true);
         }

@@ -83,7 +83,7 @@ use sdl3_sys::everything::{
     SDL_Window,
 };
 use windows_sys::Win32::Foundation::{
-    FALSE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
+    FALSE, HANDLE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -93,9 +93,12 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HCBT_ACTIVATE, HCBT_DESTROYWND, IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING,
-    MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW, SetDlgItemTextW,
+    CallNextHookEx, GetSystemMetrics, HCBT_ACTIVATE, HCBT_DESTROYWND, ICON_BIG, ICON_SMALL,
+    IDCANCEL, IDOK, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadImageW, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW,
+    SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, SendMessageW, SetDlgItemTextW,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WM_COMMAND, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
+    WM_SETICON,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -220,6 +223,69 @@ pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
             SDL_PROP_WINDOW_WIN32_HWND_POINTER,
             null_mut(),
         )
+    }
+}
+
+/// Loads a shared Win32 icon handle of size `(cx, cy)` from the host executable's embedded icon
+/// resource (`IDI_ICON1` from QEMU's `version.rc`, falling back to integer resource ordinal `1`).
+unsafe fn load_exe_icon(module: HANDLE, cx: i32, cy: i32) -> HANDLE {
+    let flags = LR_DEFAULTCOLOR | LR_SHARED;
+    let res_name = wide("IDI_ICON1");
+    // SAFETY: `module` is the current executable module handle; `res_name` is NUL-terminated UTF-16.
+    let icon = unsafe { LoadImageW(module, res_name.as_ptr(), IMAGE_ICON, cx, cy, flags) };
+    if !icon.is_null() {
+        return icon;
+    }
+    // SAFETY: `MAKEINTRESOURCEW(1)` is a valid Win32 integer resource identifier.
+    unsafe {
+        LoadImageW(
+            module,
+            std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            cx,
+            cy,
+            flags,
+        )
+    }
+}
+
+/// Applies the host executable's multi-resolution icon (`ICON_BIG` and `ICON_SMALL`) to SDL's
+/// Win32 window so the taskbar, Alt+Tab switcher, and title bar show the crisp runtime icon
+/// instead of SDL's default `IDI_APPLICATION` fallback.
+///
+/// # Safety
+///
+/// On the UI thread, which made `window`, a window SDL has open.
+pub(super) unsafe fn apply_window_icon(window: *mut SDL_Window) {
+    // SAFETY: caller guarantees `window` is a valid SDL window on the UI thread.
+    let hwnd = unsafe { handle_of(window) };
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: `NULL` requests the current executable's module handle.
+    let module = unsafe { GetModuleHandleW(null()) };
+    if module.is_null() {
+        return;
+    }
+    // SAFETY: `GetSystemMetrics` and `LoadImageW` with `LR_SHARED` require no cleanup; Windows
+    // owns shared icon handles for the lifetime of the process.
+    unsafe {
+        let big = load_exe_icon(
+            module,
+            GetSystemMetrics(SM_CXICON),
+            GetSystemMetrics(SM_CYICON),
+        );
+        if !big.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, big as LPARAM);
+        }
+        let small = load_exe_icon(
+            module,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+        );
+        if !small.is_null() {
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, small as LPARAM);
+        }
     }
 }
 
