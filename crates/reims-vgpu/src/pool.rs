@@ -1170,7 +1170,7 @@ impl Pool {
 
     /// The pieces the guest may use and the host mapped, by address: `(physical_address,
     /// length)`.
-    #[cfg(any(test, feature = "testkit"))]
+    #[cfg(test)]
     pub fn live(&self) -> Vec<(u64, u64)> {
         let st = self.shared.state.lock();
         st.pieces
