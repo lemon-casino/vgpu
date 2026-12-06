@@ -27,6 +27,7 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `REIMS_VGPU_WINDOW_SCREENS=1,0` | display i opens on the host screen the list's i-th entry names |
 | `resolution=2560x1600` | the mode the window opens for, and the guest is offered until the window's pixels are known (QEMU's reims-graphics-pci property; 1920x1080 by default); with several displays, every window's |
 | `displays=2` | the reims-graphics device's displays, 1 to 4, a window each (QEMU's reims-graphics-pci property; 1 by default) |
+| `connected=1` | the displays plugged in, display i at bit i, on a device whose displays have a connected state (x86-64 guests; QEMU's reims-graphics-pci property, also set while the VM runs; 0, no connected state, by default): a window each only while plugged in ("Opening") |
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
 
 Unset or unparsable values give the defaults below.
@@ -105,6 +106,30 @@ Unset or unparsable values give the defaults below.
   `graphics::tests::displays::each_display_reads_back_and_one_past_the_count_is_refused`
   holds the black read-back. `manual` (a VM with two displays and a kext
   that drives one)
+- On a device whose displays have a connected state (an x86-64 guest's;
+  QEMU's reims-graphics-pci `connected` property), a window opens only for
+  a display plugged in. Plugging a display in while the VM runs opens its
+  window as the VM's start would, showing what the guest last set for that
+  display (its scanout's mode, its cursor and where it put it), and the guest
+  is told the display is connected; unplugging it tells the guest, then
+  closes the window without asking anything, as the VM's end does, and the
+  display keeps its mode while it is out. Display 0 is never unplugged.
+  `test: reims-vgpu::graphics::tests::displays::a_plug_opens_the_display_s_window_and_an_unplug_closes_it`,
+  `test: reims-vgpu-graphics::device::tests::connect::a_plug_and_an_unplug_are_told_with_display_changed`,
+  `manual` (a VM with four displays, display 1 plugged in and out)
+- On such a device, a display after display 0 shows a window only once the
+  guest's driver has taken display changes, where a guest that does not
+  would never see it and its window would stay black. One plugged in at the
+  VM's start opens its window at the driver's take, not at the start, and
+  keeps it across the guest's restarts; display 0's opens at the start. A plug
+  while the VM runs, before macOS's driver starts or with drivers from before
+  display changes, is refused and opens no window; `reims-ctl displays` says
+  why in one line and exits non-zero.
+  `test: reims-vgpu::graphics::tests::displays::a_display_plugged_in_at_the_start_opens_its_window_at_the_guest_s_take`,
+  `test: reims-vgpu::graphics::tests::displays::a_plug_before_the_guest_s_take_opens_no_window`,
+  `test: reims-vgpu-graphics::device::tests::connect::a_plug_waits_for_the_guests_take_of_display_connect`,
+  `manual` (a VM of two displays whose kexts predate display changes: display
+  0's window alone, and a plug of display 1 refused)
 
 ## The picture
 

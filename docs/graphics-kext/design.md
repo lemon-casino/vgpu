@@ -1783,6 +1783,64 @@ Stages:
         session's format description from that VPS, SPS and PPS, and each
         sample from the slice segments. A failed frame publishes a length of
         0 and fails the context's next schedule, as H.264's does.
+      - **HEVC with alpha: the colour layer's VPS is written as one of two
+        layers.** AVAssetWriter's HEVC with alpha
+        (`AVVideoCodecTypeHEVCWithAlpha`) codes a stream on two of the
+        plug-in's encode contexts, both of the stream's size: the colour
+        layer's, fed `420v` surfaces, and the alpha layer's, fed `420f`
+        surfaces whose luma is the alpha plane. The plug-in sends each
+        frame's alpha layer, then its colour layer, makes the stream of the
+        two contexts' access units, the colour one's as layer 0 and the alpha
+        one's as layer 1, and takes the stream's VPS from the colour one's
+        alone (**measured**, a macOS 26.7.3 guest's plug-in, 2026-12-06). A
+        host's encoder writes a VPS of one layer, which declares no
+        auxiliary layer, and a decoder shows such a stream with every pixel
+        opaque (**measured**, VideoToolbox on an Apple-silicon Mac, macOS
+        27.2.1).
+        The driver tells the two contexts apart (`RgfxVideoDriver.cpp`). An
+        HEVC encode context codes an alpha layer where its last frame's
+        source is `420f` and the words at `+0x3cc` and `+0x42c` of that
+        frame's command are both 0 (`hevcAlphaLayer`). The plug-in writes 3
+        and 0x0101 there in every colour layer's command seen, and in plain
+        HEVC's of either range; what the words mean is unknown. A context
+        codes a colour layer where it codes no alpha layer and another live
+        HEVC encode context, whose last frame's source was of the same size,
+        does (`hevcWithAlpha`). Nothing else pairs the two: a plain HEVC
+        encode of that size, run while such a stream is coded, is taken for
+        its colour layer too, and its VPS is written with an alpha layer its
+        stream does not carry ([docs/video/bugs.md](../video/bugs.md),
+        B104).
+        A context's size and whether it codes an alpha layer are set as each
+        of its frames is sent, in the plug-in's schedule of it, and its
+        access units are published later, when the plug-in asks for them. So
+        the colour layer's first access unit, which carries the VPS, finds
+        the alpha layer's context marked, as the plug-in sends the alpha
+        layer's first frame before the colour layer's. A colour layer's
+        access unit published before its alpha layer's first frame was sent
+        would keep the host's VPS of one layer.
+        A colour layer's access unit is published with its VPS written again
+        (`withAlphaVps`, and `h265::alphaVps` in `RgfxVideoH265.cpp`): two
+        layers, the second an auxiliary picture layer of AuxId 1 (alpha)
+        that depends on no layer and is the one output layer of a layer set
+        of its own, with the SPS's representation format (size, chroma
+        format, bit depths, conformance window) and the VPS's own DPB size.
+        The SPS, PPS and slice segments stay as the host wrote them. From
+        the SPS and the single-layer form of the VPS of a stream Apple's
+        encoder wrote, `h265::alphaVps` writes that stream's VPS byte for
+        byte (`checkAlphaVps`, `guest/bundle/tests/video_h265_tests.cpp`).
+        An access unit with no VPS, a VPS of another form (more than one
+        layer or layer set, sub-layers, HRD parameters, an extension) and a
+        VPS whose SPS does not parse are published as the host wrote them,
+        and so is an access unit whose VPS written again would not fit the
+        bitstream buffer. A process logs the first colour layer's access
+        unit of each outcome that holds a VPS: its VPS written again, of a
+        form not written again, or with no room for the one written again.
+        On Linux hosts, a macOS 26.7.2 guest's HEVC-with-alpha clip (the
+        sweep tool's `video.hevcalpha`, `guest/bundle/tools/sweep`: 30
+        frames of 640x360) read back with its alpha through
+        AVAssetImageGenerator and AVAssetReader, at a mean difference of
+        0.61 on VA-API (a Radeon 780M) and 0.59 on NVENC (an RTX 3090),
+        where the case allows 6 (**measured**, 2026-12-06).
       - **A frame coded again is coded in place.** Where a frame's access
         unit comes out over the session's data rate limit
         (`kVTCompressionPropertyKey_DataRateLimits`), the plug-in codes the
@@ -2280,8 +2338,8 @@ sit in BAR0 from 0x800.
 | 0x03c | `HOST_TIME_HI` | RO | its high 32 bits |
 | 0x040 | `DOORBELL_PAGE_BIND` | WO | under `DOORBELL_PAGES`, binds doorbell page `value & 0xff` of BAR4 to context `value >> 8`, or unbinds it for context 0 ("BAR4: the doorbell pages", below); a reset unbinds every page; reads 0 |
 | 0x054 | `GUEST_BUNDLE` | WO | what the accelerator found of its Metal bundle as WindowServer opened the display, once a boot ("The guest's bundle, told to the host", below); reads 0, and a host that does not know it ignores the write |
-| 0x058 | `FEATURES_EXT` | RO | feature bits 64-95 the host offers ("Negotiated features", below): bit 0, `SHARED_TEXTURE_NAMES` ("Shared textures across processes"), used with no take; bit 2, `SURFACE_HOLD` ("The surface hold"), taken in `DRIVER_FEATURES_EXT`; bit 3, `DISPLAY_RATE` ("Display"), taken in `DRIVER_FEATURES_EXT`; bit 1 is never offered nor reused (the hold with its word in the block's header, which hosts and kexts built before the word moved offer and take); a write is ignored |
-| 0x05c | `DRIVER_FEATURES_EXT` | RW | the bits 64-95 the guest's driver took of those `FEATURES_EXT` offers that are taken (bit 2, `SURFACE_HOLD`; bit 3, `DISPLAY_RATE`); a write while `STATUS` is 1 is ignored, a reset clears it, and a read answers the bits taken |
+| 0x058 | `FEATURES_EXT` | RO | feature bits 64-95 the host offers ("Negotiated features", below): bit 0, `SHARED_TEXTURE_NAMES` ("Shared textures across processes"), used with no take; bit 2, `SURFACE_HOLD` ("The surface hold"), taken in `DRIVER_FEATURES_EXT`; bit 3, `DISPLAY_RATE` ("Display"), taken in `DRIVER_FEATURES_EXT`; bit 5, `STOP_REQUEST` ("The stop request"), taken in `DRIVER_FEATURES_EXT`; bit 1 is never offered nor reused (the hold with its word in the block's header, which hosts and kexts built before the word moved offer and take); a write is ignored |
+| 0x05c | `DRIVER_FEATURES_EXT` | RW | the bits 64-95 the guest's driver took of those `FEATURES_EXT` offers that are taken (bit 2, `SURFACE_HOLD`; bit 3, `DISPLAY_RATE`; bit 5, `STOP_REQUEST`); a write while `STATUS` is 1 is ignored, a reset clears it, and a read answers the bits taken |
 
 **The wire's version.** `VERSION` reads `RGFX_VERSION`
 (`crates/reims-vgpu-graphics/src/wire.rs`), the version of the wire the host
@@ -2452,7 +2510,10 @@ only where no negotiation can carry it.
   below). Every host offers it, and the x86-64 and arm64e kexts take it. A
   kext built before it takes nothing and is offered each size at the screen's
   rate alone; a kext that takes it on a host before it takes nothing either,
-  and sends no `SET_DISPLAY_RATE`.
+  and sends no `SET_DISPLAY_RATE`. Bit 69, `FEATURES_EXT`'s bit 5, is
+  `STOP_REQUEST`, taken: the host may ask the guest to shut down with a
+  `STOP_REQUEST` event ("The stop request", below). Every host offers it; the
+  x86-64 kext takes it, and the arm64e kext does not.
 - **The surface hold.** A host whose GPU shares the CPU's memory may make an
   image in place over guest pages it imports by their pointer (metal2vulkan's
   runtime does, over a host-memory import on a device of one memory) by
@@ -3903,6 +3964,7 @@ stage 2.
 | 0x105 | `POINTER_MOTION` | dx i32, dy i32 (right, down), wheel i32 (notches up), buttons u32 (`RGFX_POINTER_BUTTON_*`, held after it); only to a guest that took `POINTER_MOTION` |
 | 0x106 | `SCROLL` | notches_up i32, notches_right i32, fine_up i32, fine_right i32 (1/256 point); only to a guest whose `SCROLL_DEVICES` named its wheel ("Scrolling") |
 | 0x107 | `POINTER_LOOK` | display u32, a reserved u32: the host's pointer moved the tablet while the guest hides its cursor; only to a guest whose `HIDDEN_PLACES` said it reports, one every 50 ms at most ("A pointer for games", the hidden cursor's place) |
+| 0x108 | `STOP_REQUEST` | none, the header alone: the host asks the guest to shut down; only to a guest that took `STOP_REQUEST` ("The stop request") |
 
 **Display.** The first mode offered, which the guest prefers, is the host
 window's size, its width rounded down to a multiple of 16 pixels and its height
@@ -4313,8 +4375,9 @@ boot before the change logged (`RgfxFeaturesOffered`, `RgfxFeaturesWanted`,
 **How the guest learns the count.** By `MULTI_DISPLAY` (feature bit 48,
 `FEATURES_HI` bit 16), which the host offers only on a device of two displays
 or more. A guest that takes it, as it takes any bit ("Negotiated features"),
-is answered `DISPLAYS` with every display, ids 0 to count − 1, each connected,
-and gets each display's events. One that does not (the option ROM, Ambrosia's
+is answered `DISPLAYS` with every display, ids 0 to count − 1, each connected
+(each connected or not where it took `DISPLAY_CONNECT` too, below), and gets
+each display's events. One that does not (the option ROM, Ambrosia's
 module under Ambrosia's interface revision 1, a kext built before the bit, the
 arm64e kext where the firmware placed display 0's node alone) is answered
 display 0 alone, as by a device of one display: its
@@ -4325,19 +4388,98 @@ ring's service). No register is added: the kext reads `DISPLAYS` in its start,
 before it registers a framebuffer, which is the first point the count is
 needed. A reset clears the take, as it clears every bit's.
 
-**The count is fixed; no display is plugged in or out (decided for v1).** The
-count is QEMU's `displays` property, and every display is connected from the
-device's start to its end:
-- an arm64 guest's processes count their displays once each, from device-tree
-  nodes the firmware placed before the kernel started ("The arm64e kext",
-  below), so a display added later reaches no running WindowServer;
-- the x86-64 kext would make and end framebuffers while WindowServer runs, which
-  nothing calls for while closing any window powers the VM off (features.md,
-  "Leaving");
-- the device makes its consoles in QEMU's realize, and its windows as it is
-  made.
-`RgfxDisplayEntry.connected` stays in the wire for a later lane that
-disconnects a display rather than ending the VM.
+**Displays plugged in and out (`DISPLAY_CONNECT`, x86-64 guests).** On an
+arm64 guest, and on a device made without a connected state, the count is
+fixed and every display is connected from the device's start to its end: an
+arm64 guest's processes count their displays once each, from device-tree nodes
+the firmware placed before the kernel started ("The arm64e kext", below), so a
+display added later reaches no running WindowServer. A device made with a
+connected state (the C API's `connected_displays`, QEMU's `connected`
+property, a mask of the displays plugged in; reims-ctl gives every x86-64 VM
+on reims-vgpu four displays, its own count of them plugged in at the start)
+offers `FEATURES_EXT` bit 4, `DISPLAY_CONNECT`, and the host plugs its
+displays 1 to 3 in and out while it runs (`rvg_graphics_device_set_display_connected`,
+`reims-ctl displays NAME --connect N`, `--disconnect N`). Display 0 is always
+plugged in.
+- **What the guest sees.** A guest that takes the bit beside
+  `MULTI_DISPLAY` is answered `DISPLAYS` with every display from its start,
+  each `connected` 1 or 0, a display unplugged keeping the modes it was last
+  told. A plug or an unplug is told with a `DISPLAY_CHANGED` of the display at
+  its next refresh, after which `GET_DISPLAYS` answers the new state; the
+  x86-64 kext reports the change as a connection change of that display's
+  framebuffer, and WindowServer adds or drops the display. A command naming a
+  display unplugged is carried out as for one plugged in, since the guest may
+  send it before it learns of the change, but a display unplugged raises no
+  `VBLANK`, whatever `SET_VBLANK` set, as a panel that is not there has no
+  vblank, and is refreshed only to tell its change and to answer its presents:
+  its refresh thread then waits with no timer until a plug or a present of the
+  display wakes it. A guest that does not take the bit
+  (a kext built before it, the option ROM, the arm64e kext, which never takes
+  it) sees display 0 alone, as on a device of one display.
+- **The scanouts' BAR.** Display 0's scanout room is the whole of
+  `RGFX_SCANOUT_SPAN`, as on a device of one display, so the accelerator's
+  blocks keep their room, and displays 1 to 3 scan out in a BAR of their own,
+  BAR 5: 256 MiB, 32-bit and prefetchable, three rooms of `RGFX_SCANOUTS_ROOM`
+  (85.3 MiB: 6016 × 3384 fits, 7680 × 4320 does not), named in every message by
+  region offset `RGFX_SCANOUTS_OFFSET` (1 GiB) on. No room depends on which
+  displays are plugged in. x86-64 macOS 11.7.11 and 26.7.2 under OVMF place
+  the BAR at 0x8000_0000, beside BAR 2 (measured on a Linux host with an RTX
+  3090). The host maps the BAR's memory only from the guest's take of the bit
+  to its write without it or a reset, so a guest that never takes the bit
+  never has memory there; the x86-64 kext takes the bit only where BAR 5 maps
+  the whole span, and touches the BAR only after the take. The memory stays
+  the device's from the first take to its end: on Windows it is committed at
+  the take, and on Linux each page is backed as the guest first writes it.
+  The kext writes a display's room only once the display was plugged in (its
+  zeros for a new WindowServer included, `RgfxRoomWrites`), so a display
+  never plugged in costs no host memory, and one that was plugged in keeps
+  about 85 MiB of host memory until the VM stops. Measured on macOS 26.7.2 on
+  a Linux host with an RTX 3090: none of the 256 MiB backed with one display
+  plugged in, across a logout too; one room, 85.3 MiB, after a logout with
+  display 1 plugged in, and no more after it was unplugged and another
+  logout.
+- **Snapshots.** A device snapshot (a VM's suspend) carries neither which
+  displays are plugged in nor a byte of BAR 5, so the host refuses one, with
+  one error line naming why and the VM running on, while a display after
+  display 0 is plugged in, and from the first time one was plugged in while
+  the guest held BAR 5 to the device's end, as its room may hold the guest's
+  writes (`Device::snapshot_refusal`).
+- **The controllers.** IOGraphics makes one controller of the framebuffers that
+  publish one `IOFBDependentID`. Without the bit, every display's framebuffer is
+  the device's controller's, at its display's index. A kext that took the bit
+  makes each display's framebuffer a controller of its own (its own registry ID
+  at index 0), so that a plug or an unplug of one display leaves the others'
+  `IODisplayConnect` as it was (`RgfxDisplayTable.hpp`, `rgfxDependentOf`).
+  With one controller, display 0's `IODisplayConnect` was made anew at each
+  plug and unplug of display 1, and display 0's flips stopped for 1.1 to 1.2 s
+  each time (measured on macOS 26.7.2 on a Linux host with an RTX 3090).
+- **The other displays at a plug.** Plugging a display in or out pauses the
+  other displays for about 1.2 s: display 0's frames stopped for 1.13 to
+  1.21 s on macOS 26.7.2 and 1.11 to 1.17 s on macOS 11.7.11, with no black
+  frame and no mode change (measured on a Linux host with an RTX 3090).
+  WindowServer sends display 0 no frame in that time: its log shows it
+  waiting 1 s after the connection change, then reconfiguring its displays,
+  and display 0's frames come again as the reconfiguration ends. Each frame the
+  device was sent around the pause was shown within a few milliseconds.
+- **The windows.** A window opens only for a display plugged in: display 0's
+  at the VM's start, and each other's at the guest's take of the bit, not at
+  the start, so a guest whose kext never takes it (one built before it) shows
+  display 0's window alone. A plug opens the display's window as the take
+  would. A plug while the guest has not taken the bit, before its kext starts
+  or with a kext from before it, is refused and opens no window, as the guest
+  would not see the display: QEMU's `connected` set fails, its read-only
+  `display-changes` property answers whether the guest has taken the bit, and
+  `reims-ctl displays` reads it first and says why in one line. An unplug
+  closes the window without asking anything, and the windows stay open across
+  a restart of the guest (`crates/reims-vgpu-window/features.md`).
+- **A known cosmetic difference.** macOS takes every display of the device for
+  a built-in one: System Settings' Displays names each "Built-in Display", and
+  System Information lists each with Connection Type Internal (seen on macOS
+  26.7.2; System Information's line on 11.7.11 too). Marking displays 1 to 3
+  external is a later item.
+- **macOS 11's windows at an unplug.** Where the windows on a display go when
+  it is unplugged is measured on macOS 26.7.2 alone, where they moved to
+  display 0 and back at the replug; on macOS 11 it is not measured.
 
 **Messages name their display.** Each display message carries the display's
 id already: `SET_SCANOUT`, `SET_CURSOR`, `MOVE_CURSOR`, `SET_VBLANK`,
@@ -5273,6 +5415,62 @@ instead:
   kext, a kext built before it, the option ROM, Ambrosia's module) is sent no
   `SCROLL`, and its scrolling reaches the tablet as before.
 
+## The stop request
+
+`reims-ctl stop` asks macOS to shut down with Control-Option-Command-Power
+and, a third of its timeout in, the machine's power button. Setup Assistant
+ignores both, so a guest that sits in it (a fresh install before its setup, a
+disk that boots as a new Mac) ran out the stop's timeout and was powered off
+with its volumes mounted (measured: macOS 11.7.11 in Setup Assistant, brought
+back by removing its setup-done marker, on a Linux host with an RTX 3090,
+where the keys reached loginwindow, which asked Setup Assistant to quit, and
+it did not; and macOS 26.7.2 booted as a new Mac on a host with a Radeon
+780M). No documented kernel interface lets a kext shut macOS down cleanly:
+`reboot(2)` is user space's, and a kext's halt runs after the kernel's
+shutdown, with no sync or unmount. So the host asks, the kext publishes, and
+macOS's own program shuts down:
+- **The wire.** `FEATURES_EXT` bit 5, `STOP_REQUEST`, taken in
+  `DRIVER_FEATURES_EXT`. Where the guest took it, the host's
+  `rvg_graphics_device_request_stop` has the device post `STOP_REQUEST`
+  (0x108, `RgfxStopRequest`, its header alone) onto the control completion
+  ring at display 0's next refresh after the driver's start, once. A guest
+  that did not take it (the option ROM, a kext built before the bit, the
+  arm64e kext) is never asked: the call answers 0 and posts nothing. A reset
+  clears the take and drops a request not yet posted, so no request reaches
+  the guest's next boot.
+- **The kext.** The x86-64 kext takes the bit. At the first `STOP_REQUEST` of
+  a boot it publishes a service of its own class, `RgfxStopRequestService`, a
+  child of display 0's framebuffer; later ones change nothing. It publishes
+  none at its start, so a boot never starts with one.
+- **The job.** RgfxGate's install pass writes
+  `/Library/LaunchDaemons/ai.aneesiqbal.ReimsGraphics.stop.plist` on the Data
+  volume at each boot of the full system, where it is missing or other than
+  the kext's, and never in the installer or Recovery. Its one program is
+  macOS's `/sbin/shutdown -h now`, which launchd runs when a service of class
+  `RgfxStopRequestService` appears (`LaunchEvents`,
+  `com.apple.iokit.matching`, with `IOMatchLaunchStream`). launchd reads the
+  directory at its start, so the job runs from the boot after the one that
+  wrote it. On macOS 26.7.2, System Settings lists it under General, Login
+  Items & Extensions, App Background Activity, by its program, as "shutdown,
+  Item from unidentified developer.", with a switch its user may turn off,
+  which asks for an administrator's password. Turned off, launchd no longer
+  loads the job, and a stop in Setup Assistant ends at the power-off at its
+  timeout, as before the job (measured).
+- **The host's order.** `reims-ctl stop` sends the keys at once, and the power
+  button and the request (QEMU's `x-stop-request` property) a third of its
+  timeout in, then powers off at the timeout. A desktop shuts down at the
+  keys, with its save prompts, well before that (9.2 s with an unsaved
+  document on macOS 26.7.2, measured), so the request reaches a guest that has
+  not shut down a third of the timeout in: one that ignored the keys and the
+  button, or one whose user has not answered a save prompt. A stop with no
+  timeout, which waits for the guest as long as it takes, sends no request.
+- **What stays uncovered.** The boot that writes the job: a fresh install's
+  first Setup Assistant, and the first boot on kexts that add it. A boot
+  that rewrites a changed job still has the one launchd read at its start.
+  arm64 guests: the arm64e kext does not take the bit, as an
+  arm64 VM meets Setup Assistant in the first full boot after its restore,
+  which is the boot that would write the job.
+
 ## Stage 3 wire protocol: the Metal-call stream
 
 Stage 3 keeps the stage-2 transport unchanged — the registers, the region, the
@@ -5520,7 +5718,9 @@ when a new WindowServer process opens the server connection: never at boot,
 and never when the same WindowServer opens it again. The new owner maps the
 whole room through the VRAM range, so the pass zeroes the display's whole share
 of the region (128 MiB in the boots measured here), and the host then backs all
-of it: up to 128 MiB of the host's RAM committed per VM from its first
+of it (on a device whose displays are plugged in and out, a room past display
+0's is zeroed only where its display was plugged in since its last zeros, as
+"The scanouts' BAR" says): up to 128 MiB of the host's RAM committed per VM from its first
 WindowServer replacement on, where the last owner's frames had touched only a
 frame or two of it. The stores took 103 ms on a Linux host under KVM (Radeon
 780M, job m3-max-49882) and 802 ms on a Windows host under WHP (UHD 630, job

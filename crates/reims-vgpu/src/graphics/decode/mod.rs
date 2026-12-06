@@ -260,6 +260,7 @@ pub(crate) use lane::{LANE_MOST, LANE_THREADS};
 use lane::{Lane, Turn};
 #[cfg(test)]
 pub(crate) use library::KEY_BESIDE_MIN as TEST_KEY_BESIDE_MIN;
+pub(crate) use library::LibraryKey;
 #[cfg(test)]
 pub(crate) use library::tests::{metallib as test_metallib, sha as test_sha};
 #[cfg(test)]
@@ -267,7 +268,6 @@ pub(crate) use library::verified_key as test_key;
 #[cfg(test)]
 pub(crate) use library::whole_key as test_whole_key;
 use library::{Libraries, LibraryRef};
-pub(crate) use library::LibraryKey;
 pub(crate) use library::{LibraryJob, LibraryStart, MadeLibrary, complete, make_library};
 use managed::{STORAGE_MODE_MANAGED, storage_mode};
 pub(crate) use pipeline_key::PipelineKey;
@@ -623,9 +623,6 @@ fn new_sampler<P: Platform>(
     })
 }
 
-/// A host handle for one guest object, by kind. Later increments read these to
-/// bind resources into command buffers; this slice only inserts them on a create
-/// and drops them on a destroy.
 /// Live dynamic values captured from active GPU objects during a snapshot.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LiveValues {
@@ -636,6 +633,9 @@ pub(crate) struct LiveValues {
     pub(crate) surface_caches: Vec<(u64, Vec<u8>)>,
 }
 
+/// A host handle for one guest object, by kind. Later increments read these to
+/// bind resources into command buffers; this slice only inserts them on a create
+/// and drops them on a destroy.
 enum ObjHandle<P: Platform> {
     Event(P::Event),
     Fence(P::Fence),
@@ -3934,7 +3934,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// The objects the tables hold (for the tests).
     /// Flushes all background decoder workers (surface, let-go, close, video) for quiesce.
     pub(crate) fn flush_workers(&self) {
         self.shared.surface_worker.flush();
@@ -3993,7 +3992,6 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
-    /// Replays a `SURFACE_PAGES` registration synchronously without sending a wire reply.
     /// Restores pre-suspend seqno watermarks for a restored command queue.
     pub(crate) fn restore_queue_watermark(&self, queue: u64, seqno: u64) {
         self.shared
@@ -4002,6 +4000,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             .restore_queue_watermark(queue, seqno);
     }
 
+    /// Replays a `SURFACE_PAGES` registration synchronously without sending a wire reply.
     pub(crate) fn replay_surface_pages(
         &self,
         device: &P::Device,
@@ -4214,6 +4213,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         Ok(())
     }
 
+    /// The objects the tables hold (for the tests).
     #[cfg(any(test, feature = "testkit"))]
     pub fn object_count(&self) -> usize {
         let contexts: Vec<Arc<Context<P>>> =

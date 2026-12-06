@@ -218,6 +218,101 @@ pub fn resume(vm: &Vm) -> Result<String> {
     ))
 }
 
+/// Which of a running VM's displays are plugged in, after plugging in those of `connect` and
+/// unplugging those of `disconnect` (reims-graphics-pci's `connected`, over QMP), one line a
+/// display. Only an x86-64 VM on reims-vgpu started by a reims-ctl that gives its device a
+/// connected state has one.
+pub fn displays(vm: &Vm, connect: &[u32], disconnect: &[u32]) -> Result<String> {
+    let name = vm.name();
+    if !running(vm) {
+        bail!("{name} is not running");
+    }
+    let mut q = qmp::Qmp::connect(&vm.qmp_socket(), Duration::from_secs(10))?;
+    let at = json!({ "path": crate::logs::DISPLAY_PATH, "property": "connected" });
+    let now = q
+        .execute("qom-get", Some(at.clone()))
+        .ok()
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v != 0)
+        .with_context(|| {
+            format!(
+                "{name}'s displays cannot be plugged in or out: only an x86-64 VM on reims-vgpu \
+                 started by this version of reims-ctl has displays to plug"
+            )
+        })?;
+    let wanted = plugged(now, connect, disconnect)?;
+    if wanted & !now != 0 {
+        // A plug reaches the guest only once its driver took display changes: before that, or
+        // with drivers that predate them, the device refuses it and opens no window.
+        let changes = json!({ "path": crate::logs::DISPLAY_PATH, "property": "display-changes" });
+        if q.execute("qom-get", Some(changes))?.as_bool() != Some(true) {
+            bail!("{}", no_display_changes(name));
+        }
+    }
+    if wanted != now {
+        let mut set = at;
+        set["value"] = json!(wanted);
+        q.execute("qom-set", Some(set))?;
+    }
+    Ok(displays_line(name, wanted))
+}
+
+/// Why a VM's display was not plugged in: its macOS has not taken display changes, as while it
+/// starts up, or with drivers from before them, which `update-opencore` renews. The device
+/// cannot tell the two apart.
+fn no_display_changes(name: &str) -> String {
+    format!(
+        "{name}'s macOS does not take display changes, so no display was plugged in: if it is \
+         still starting up, try again once it is up; if not, its OpenCore image holds drivers \
+         from before display changes, and reims-ctl update-opencore {name} (with the VM \
+         stopped) renews it"
+    )
+}
+
+/// The displays plugged in once those of `connect` are plugged in and those of `disconnect`
+/// unplugged, from `now`, display i at bit i: an error for display 0 unplugged, a display past
+/// the device's, or one named in both.
+pub fn plugged(now: u32, connect: &[u32], disconnect: &[u32]) -> Result<u32> {
+    let mut mask = now;
+    for &d in connect.iter().chain(disconnect) {
+        if d >= crate::vm::DISPLAYS_MAX {
+            bail!(
+                "no display {d}: the displays are 0 to {}",
+                crate::vm::DISPLAYS_MAX - 1
+            );
+        }
+    }
+    if let Some(d) = connect.iter().find(|d| disconnect.contains(d)) {
+        bail!("display {d} is both plugged in and unplugged: name it once");
+    }
+    if disconnect.contains(&0) {
+        bail!("display 0 stays plugged in");
+    }
+    for &d in connect {
+        mask |= 1 << d;
+    }
+    for &d in disconnect {
+        mask &= !(1 << d);
+    }
+    Ok(mask)
+}
+
+/// `name`'s displays, one line each, plugged in where bit i of `mask` is set.
+fn displays_line(name: &str, mask: u32) -> String {
+    (0..crate::vm::DISPLAYS_MAX)
+        .map(|d| {
+            let state = if mask & (1 << d) != 0 {
+                "plugged in"
+            } else {
+                "unplugged"
+            };
+            format!("{name}: display {d} {state}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A VM's state, as its summary states it: running, with QEMU's pid `pid`, headless where its
 /// start was ([`started_headless`]), with the command that shows its screen; or paused because
 /// the host's disk is full (`full`); or stopped, with why where its QEMU log tells
@@ -1215,21 +1310,24 @@ pub fn other_using(
 }
 
 /// Readies the VM's directory for a run of QEMU: its logs rotated, and the QMP socket's
-/// directory made. Returns the socket.
+/// directory made, its path refused where it is too long for a socket
+/// ([`crate::vm::check_socket_path`]). Returns the socket.
 ///
 /// The pid file and the socket an earlier run left stay where they are. QEMU locks its pid file
 /// before it opens anything else, so a second QEMU of a VM that already runs, from a start
 /// racing this one, ends there, before it opens the VM's disks or replaces the first one's
-/// socket; and QEMU replaces a stale socket itself. Deleted here, the second QEMU would lock a
-/// new file and run on the disks the first one writes, which on macOS, where QEMU locks no
-/// image, nothing else stops.
+/// socket; and QEMU replaces a stale socket itself, at its own path alone, which is this VM's
+/// (`vm::qmp_socket_outside`), so another VM's socket in the runtime directory stays. Deleted
+/// here, the second QEMU would lock a new file and run on the disks the first one writes, which
+/// on macOS, where QEMU locks no image, nothing else stops.
 fn prepare_run(vm: &Vm) -> Result<std::path::PathBuf> {
+    let sock = vm.qmp_socket_made();
+    crate::vm::check_socket_path(&sock)?;
     std::fs::create_dir_all(vm.logs_dir())?;
     rotate(&vm.qemu_log());
     if vm.config.logs.enabled {
         rotate(&vm.serial_log());
     }
-    let sock = vm.qmp_socket();
     if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
         private_dir(d)?;
     }
@@ -1834,19 +1932,24 @@ pub fn retry_after(how: Option<RamRefused>, tries: u32) -> Option<Duration> {
 /// ([`retry_after`]).
 pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 
-/// Stops the VM: macOS's Control-Option-Command-Power on the USB keyboard ("quit all apps,
-/// then shut down", which asks about unsaved documents), then, a third of `timeout` in, the
-/// machine's power button (ACPI's on q35), and at `timeout` a power-off; with
-/// `force`, the power-off at once. With no `timeout` it waits until the guest shuts down, the
-/// button a third of [`DEFAULT_STOP_TIMEOUT`] in, and never powers the VM off: where neither the
-/// keys nor the button reach the guest, it ends with an error instead. `progress` hears each
-/// step, a request that did not reach the guest with QMP's answer.
+/// Stops the VM: macOS's Control-Option-Command-Power on the USB keyboard ("quit all apps, then
+/// shut down", which asks about unsaved documents), then, a third of `timeout` in, the machine's
+/// power button (ACPI's on q35) and the guest's stop request ([`request_stop`]), and at `timeout` a
+/// power-off; with `force`, the power-off at once. With no `timeout` it waits until the guest shuts
+/// down, the button a third of [`DEFAULT_STOP_TIMEOUT`] in, and never powers the VM off: where
+/// neither the keys nor the button reach the guest, it ends with an error instead. `progress` hears
+/// each step, a request that did not reach the guest with QMP's answer.
 ///
 /// The keys come first: they shut a macOS 26.7.2 guest down within 20 s (2026-11-07, Radeon 780M
-/// host). Neither they nor the button shut down a guest whose Setup Assistant is open, which macOS
-/// opens once on a Mac it has not run on (`create`'s note, `new_mac_note`), so that stop ends in
-/// the power-off, saying why it may have come; where neither reached the guest, it says that
-/// instead ([`UNASKED`]), since no question in the guest held anything up.
+/// host), asking about unsaved documents, which the stop request skips. Neither they nor the
+/// button shut down a guest whose Setup Assistant is open, which macOS opens once on a Mac it has
+/// not run on (`create`'s note, `new_mac_note`) and on a fresh install's first boots; the stop
+/// request does, from the boot after the guest's drivers wrote its job. A guest whose drivers do
+/// not take the request (older drivers, an arm64 VM's) gets the keys and the button alone, as
+/// before it, and its stop ends in the power-off, saying why it may have come; where nothing
+/// reached the guest, it says that instead ([`UNASKED`]), since no question in the guest held
+/// anything up. A stop with no `timeout` sends no request: it waits for the guest, its save
+/// prompts among it, as long as that takes.
 ///
 /// An arm64 VM in its first boot ([`first_boot_left`]) gets neither: that boot ends with no guest
 /// running to shut down, so the stop powers the VM off at once, saying why, and with no
@@ -1907,6 +2010,10 @@ pub fn stop(
         let start = Instant::now();
         let button_at = timeout.unwrap_or(DEFAULT_STOP_TIMEOUT) / 3;
         let mut button = false;
+        // The stop request goes beside the button a third of a timeout in, never sooner: it
+        // skips the save prompts the keys ask, so a desktop gets those first.
+        let request_at = request_at(timeout);
+        let mut requested = false;
         let mut looked = start;
         while timeout.is_none_or(|t| start.elapsed() < t) {
             if !alive(p) {
@@ -1932,6 +2039,18 @@ pub fn stop(
                     }
                 }
             }
+            if let Some(at) = request_at
+                && !requested
+                && start.elapsed() >= at
+            {
+                requested = true;
+                // A refusal (older drivers, another display device, an older QEMU) says nothing:
+                // the stop goes on as it did before the request.
+                if request_stop(&sock).is_ok() {
+                    progress(REQUESTED);
+                    unasked = false;
+                }
+            }
             std::thread::sleep(Duration::from_millis(300));
         }
     }
@@ -1947,6 +2066,35 @@ pub fn stop(
         _ => {}
     }
     power_off(vm, p, &mut progress)
+}
+
+/// The display device's property whose set to true asks the guest to shut down (QEMU's
+/// reims-graphics-pci `x-stop-request`, the library's `rvg_graphics_device_request_stop`).
+const STOP_REQUEST_PROPERTY: &str = "x-stop-request";
+
+/// What a stop says once the guest's drivers took its request to shut down.
+pub const REQUESTED: &str = "asked it to shut down through reims-vgpu's drivers too";
+
+/// When a stop with `timeout` asks the guest's drivers to shut it down ([`request_stop`]): a third
+/// of the timeout in, beside the power button; never with no timeout, which waits for the guest,
+/// its save prompts among it, as long as that takes.
+fn request_at(timeout: Option<Duration>) -> Option<Duration> {
+    timeout.map(|t| t / 3)
+}
+
+/// The `qom-set` that asks the guest to shut down ([`STOP_REQUEST_PROPERTY`]).
+fn stop_request() -> serde_json::Value {
+    json!({ "path": crate::logs::DISPLAY_PATH, "property": STOP_REQUEST_PROPERTY, "value": true })
+}
+
+/// Asks the guest on QMP's `sock` to shut down through its display device: the reims-graphics
+/// device posts the request to the guest's x86-64 kext, and a launchd job RgfxGate writes runs
+/// macOS's own `/sbin/shutdown -h now`, which Setup Assistant does not hold up
+/// (docs/graphics-kext/design.md, "The stop request"). QMP's error where the guest's drivers do
+/// not take the request (older drivers, an arm64 VM's), the device is VMware SVGA, or QEMU
+/// predates the property.
+fn request_stop(sock: &Path) -> Result<()> {
+    qmp::run(sock, "qom-set", Some(stop_request())).map(drop)
 }
 
 /// Whether `vm` is an arm64 VM whose first boot is left to finish: the restore keeps its copies
@@ -2401,6 +2549,40 @@ impl Drop for TestQemu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line a plug the guest cannot take reads: one line, naming update-opencore
+    #[test]
+    fn a_plug_the_guest_cannot_take_names_update_opencore() {
+        let line = no_display_changes("mac");
+        assert!(!line.contains('\n'), "one line");
+        assert!(line.starts_with("mac's macOS does not take display changes"));
+        assert!(line.contains("try again once it is up"));
+        assert!(line.contains("reims-ctl update-opencore mac"));
+    }
+
+    /// A plug and an unplug change only their displays' bits; display 0 never goes, a display
+    /// past the device's four and one named both ways are refused, and the state reads a line
+    /// a display
+    #[test]
+    fn displays_plug_in_and_out_by_their_bits() {
+        assert_eq!(plugged(0b0001, &[1], &[]).unwrap(), 0b0011);
+        assert_eq!(plugged(0b0011, &[], &[1]).unwrap(), 0b0001);
+        assert_eq!(plugged(0b0011, &[2, 3], &[1]).unwrap(), 0b1101);
+        assert_eq!(
+            plugged(0b0011, &[1], &[]).unwrap(),
+            0b0011,
+            "plugged in already"
+        );
+        assert_eq!(plugged(0b0001, &[], &[]).unwrap(), 0b0001);
+        assert!(plugged(0b0011, &[], &[0]).is_err(), "display 0 stays");
+        assert!(plugged(0b0001, &[4], &[]).is_err(), "no display 4");
+        assert!(plugged(0b0001, &[2], &[2]).is_err(), "both ways");
+        assert_eq!(
+            displays_line("t", 0b0101),
+            "t: display 0 plugged in\nt: display 1 unplugged\nt: display 2 plugged in\n\
+             t: display 3 unplugged"
+        );
+    }
 
     /// Where the library's reason no window shows names the GPU the desktop is drawn on by its DRM
     /// node, the start names that GPU by its number in `reims-ctl gpus` and says how to give it to
@@ -3537,12 +3719,44 @@ mod tests {
         std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         std::fs::write(&sock, "").unwrap();
         std::fs::write(vm.pidfile(), "1234\n").unwrap();
+        // Another VM's socket in the same directory, as the runtime directory holds every VM's
+        // on Windows, and same-named VMs' in two lists of VMs: a start leaves it too.
+        let other = Vm {
+            dir: d.join("other"),
+            config: vm.config.clone(),
+        };
+        let theirs = other.qmp_socket_made();
+        assert_ne!(theirs, sock);
+        std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+        std::fs::write(&theirs, "").unwrap();
         assert_eq!(prepare_run(&vm).unwrap(), sock);
         assert_eq!(std::fs::read_to_string(vm.pidfile()).unwrap(), "1234\n");
         assert!(sock.exists());
+        assert!(theirs.exists());
         assert!(vm.logs_dir().is_dir());
         let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_file(&theirs);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A QMP socket's path too long for a socket, as a long `%TEMP%` makes it on Windows, is
+    /// refused, naming the path and its length, which a start does before QEMU runs
+    /// ([`prepare_run`]).
+    #[test]
+    fn a_qmp_socket_path_too_long_for_a_socket_is_refused_with_its_length() {
+        let long = Path::new(r"C:\Users")
+            .join("u".repeat(100))
+            .join("socket.qmp");
+        let len = long.as_os_str().len();
+        let refused = crate::vm::check_socket_path(&long).unwrap_err().to_string();
+        assert!(
+            refused.starts_with(&format!(
+                "the VM's QMP socket, {}, is {len} bytes long, past the ",
+                long.display()
+            )),
+            "{refused}"
+        );
+        crate::vm::check_socket_path(&Path::new("/run").join("s.qmp")).unwrap();
     }
 
     /// A QMP server at `sock` that greets, answers every command, and records each command but
@@ -3931,7 +4145,7 @@ mod tests {
             "unasked",
             "running",
             false,
-            &["send-key", "system_powerdown"],
+            &["send-key", "system_powerdown", "qom-set"],
         );
         let mut steps = Vec::new();
         stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
@@ -3954,10 +4168,21 @@ mod tests {
         );
         assert_eq!(
             f.commands(),
-            ["send-key", "system_powerdown", "query-status", "quit"]
+            [
+                "send-key",
+                "system_powerdown",
+                "qom-set",
+                "query-status",
+                "quit"
+            ]
         );
 
-        let f = FakeQemu::refusing("unpressed", "running", false, &["system_powerdown"]);
+        let f = FakeQemu::refusing(
+            "unpressed",
+            "running",
+            false,
+            &["system_powerdown", "qom-set"],
+        );
         let mut steps = Vec::new();
         stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
         assert_eq!(
@@ -3974,8 +4199,70 @@ mod tests {
         );
         assert_eq!(
             f.commands(),
-            ["send-key", "system_powerdown", "query-status", "quit"]
+            [
+                "send-key",
+                "system_powerdown",
+                "qom-set",
+                "query-status",
+                "quit"
+            ]
         );
+    }
+
+    /// A stop with a timeout asks the guest's drivers to shut it down a third of the timeout in,
+    /// beside the power button, by a `qom-set` of the display device's `x-stop-request`, and says
+    /// so where they took it. Where they did not (older drivers, an arm64 VM's, VMware SVGA, an
+    /// older QEMU), QMP's refusal changes nothing the stop says or does: the stop goes on as it
+    /// did before the request. A stop with no timeout sends none.
+    #[test]
+    fn a_stop_asks_the_guests_drivers_a_third_of_its_timeout_in() {
+        let timeout = Some(Duration::from_secs(1));
+        let keys = "asked the guest to shut down (Control-Option-Command-Power)";
+        let button = "still running: pressed its power button";
+
+        let f = FakeQemu::new("requested", "running", false);
+        let mut steps = Vec::new();
+        stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
+        assert_eq!(steps, [keys, button, REQUESTED, NO_SHUTDOWN, "powered off"]);
+        assert_eq!(
+            f.commands(),
+            [
+                "send-key",
+                "system_powerdown",
+                "qom-set",
+                "query-status",
+                "quit"
+            ]
+        );
+
+        let f = FakeQemu::refusing("unrequested", "running", false, &["qom-set"]);
+        let mut steps = Vec::new();
+        stop(&f.vm, false, timeout, |s| steps.push(s.to_string())).unwrap();
+        assert_eq!(steps, [keys, button, NO_SHUTDOWN, "powered off"]);
+        assert_eq!(
+            f.commands(),
+            [
+                "send-key",
+                "system_powerdown",
+                "qom-set",
+                "query-status",
+                "quit"
+            ]
+        );
+
+        assert_eq!(
+            stop_request(),
+            json!({
+                "path": "/machine/peripheral/gfx",
+                "property": "x-stop-request",
+                "value": true,
+            })
+        );
+        assert_eq!(
+            request_at(Some(Duration::from_secs(90))),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(request_at(None), None);
     }
 
     /// A stop of an arm64 VM in its first boot, which reims-restore's finish has not readied yet
@@ -4093,6 +4380,8 @@ mod tests {
         };
         let qemu = || test_qemu(&vm.pidfile(), 10);
         let mut running = qemu();
+        // Outside the VM's directory on Windows, as every VM's (vm::qmp_socket_outside).
+        std::fs::create_dir_all(vm.qmp_socket().parent().unwrap()).unwrap();
         let asked = fake_qmp(&vm.qmp_socket());
         let (tx, rx) = std::sync::mpsc::channel();
         let stopping = {

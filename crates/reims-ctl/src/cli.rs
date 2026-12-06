@@ -78,6 +78,7 @@ pub enum Cmd {
         headless: bool,
     },
     /// Shut a VM down; if the guest has not shut down when the timeout ends, power it off
+    #[command(after_help = STOP_HELP)]
     Stop {
         name: String,
         /// Power off at once
@@ -91,6 +92,22 @@ pub enum Cmd {
     /// Resume a VM that QEMU paused because this host's disk is full, once there is room on it
     /// again: its guest carries on from where it stopped
     Resume { name: String },
+    /// Show which of a running x86-64 VM's displays are plugged in, and plug one in or out
+    ///
+    /// Show which of a running x86-64 VM's four displays are plugged in, and plug one in or
+    /// out while it runs, as a monitor's cable would: macOS sees the display arrive or go, and
+    /// its window opens or closes. A plug waits for macOS to be up with reims-vgpu's drivers:
+    /// before that it says why and plugs nothing. Display 0 stays plugged in. Nothing is saved:
+    /// the next start plugs in the VM's own count of displays (`reims-ctl set NAME --displays N`).
+    Displays {
+        name: String,
+        /// Plug this display in, 1 to 3 (repeatable)
+        #[arg(long, value_name = "N")]
+        connect: Vec<u32>,
+        /// Unplug this display, 1 to 3 (repeatable)
+        #[arg(long, value_name = "N")]
+        disconnect: Vec<u32>,
+    },
     /// Show a VM's settings and state
     Show { name: String },
     /// Change a VM's settings (they apply at its next start)
@@ -234,6 +251,22 @@ holds another, as after the VM moves to another host; a processor of no such fam
 OpenCore's own pick. About This Mac counts the VM's CPUs rounded up to a power of two, so 5 CPUs \
 show as 8 cores, and says Unknown where Apple has no name for that many in the family: Core i5 \
 and i7 are named at 2 to 8 CPUs, Core i9 at 5 to 8, Core i3 at 2 to 4, and a Xeon at 1 to 16.";
+
+const STOP_HELP: &str = "\
+Stop presses Control-Option-Command-Power on the guest's keyboard at once, which quits macOS's \
+apps and shuts it down, asking about unsaved documents. Where the guest still runs a third of the \
+timeout in, stop presses the VM's power button and asks macOS to shut down through reims-vgpu's \
+drivers, which run macOS's own shutdown -h now: that shuts down a guest that ignores the keys and \
+the button, as Setup Assistant does. At the timeout stop powers the VM off. With no timeout it \
+asks nothing of the drivers, and waits for the guest.
+
+The drivers add a background item that runs shutdown. On macOS 26, System Settings lists it \
+under General, Login Items & Extensions, App Background Activity, as shutdown, an item from an \
+unidentified developer, and it may be turned off there, which asks for an administrator's \
+password; a stop then shuts the guest down by the keys and the button alone. The item works \
+from the boot after the drivers add it, so a fresh install's first Setup Assistant, and the \
+first boot on drivers that add it, still end in the power-off. arm64 VMs get the keys and the \
+button alone: an arm64 VM's Setup Assistant comes in the boot that would add the item.";
 
 const VIEW_HELP: &str = "\
 For a VM started headless (reims-ctl start NAME --headless) or on a host with no screen, to \
@@ -954,6 +987,14 @@ pub fn main(cli: Cli) -> Result<i32> {
             runtime::stop(&vm, force, t, |s| println!("{name}: {s}"))?;
         }
         Cmd::Resume { name } => println!("{}", runtime::resume(&Registry::load()?.open(&name)?)?),
+        Cmd::Displays {
+            name,
+            connect,
+            disconnect,
+        } => println!(
+            "{}",
+            runtime::displays(&Registry::load()?.open(&name)?, &connect, &disconnect)?
+        ),
         Cmd::Show { name } => show(&Registry::load()?.open(&name)?, host),
         Cmd::Set(a) => set(*a, host)?,
         Cmd::View {

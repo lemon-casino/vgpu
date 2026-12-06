@@ -329,6 +329,7 @@ impl LiveLog {
         st.surface_pages.clear();
         st.standalone_textures.clear();
         st.presented_surfaces.fill(0);
+        st.library_bytes_by_key.clear();
     }
 
     pub(crate) fn export(
@@ -700,7 +701,7 @@ fn compact_records(records: &[LogRecord]) -> Vec<LogRecord> {
         .collect()
 }
 
-/// Complete serialized snapshot of a [`super::GraphicsDevice`].
+/// A [`super::GraphicsDevice`]'s snapshot, as `RVGSNAP1` carries it.
 pub(crate) struct VgpuSnapshot {
     pub(crate) device_snapshot: Vec<u8>,
     pub(crate) shared_pool: Option<PoolSnapshot>,
@@ -1103,7 +1104,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn live_log_retains_destroyed_parent_library_for_live_pipeline() {
         let log = LiveLog::new(1);

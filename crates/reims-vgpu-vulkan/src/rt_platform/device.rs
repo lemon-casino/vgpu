@@ -269,8 +269,10 @@
 //! [`ATTACHMENT_READ_COPY_BYTES_CODE`], so a host's line says which route its draws took, and
 //! those bytes split two ways: by read, at the fragment's own pixel or of the whole texture
 //! ([`ATTACHMENT_READ_COPY_OWN_PIXEL_CODE`], [`ATTACHMENT_READ_COPY_WHOLE_TEXTURE_CODE`]), and by
-//! moment, the pass's first copy into a shadow, a copy after a barrier left it holding nothing, or
-//! one of what it did not hold yet ([`ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE`],
+//! moment, the pass's first copy into a shadow, a copy of what a memory barrier left out of date
+//! in what it holds (where the draws before the barrier rendered, or all a draw reads where the
+//! barrier left it holding nothing), or one of what it did not hold yet
+//! ([`ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE`],
 //! [`ATTACHMENT_READ_COPY_AFTER_BARRIER_CODE`], [`ATTACHMENT_READ_COPY_BEYOND_HELD_CODE`]); each
 //! split sums to the bytes.
 //!
@@ -706,9 +708,11 @@ pub const ATTACHMENT_READ_COPY_WHOLE_TEXTURE_CODE: &str =
 pub const ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE: &str =
     "rt-attachment-read-copy-bytes-first-in-pass";
 
-/// The code of those bytes copied into a shadow a barrier left holding nothing
-/// (`Metrics::attachment_read_copy_bytes_after_barrier`), an amount on the counts line
-/// ([`fold_metrics`]).
+/// The code of those bytes copied of what a memory barrier left out of date in what a shadow
+/// holds, where the draws before it rendered, or, where the barrier left the shadow holding
+/// nothing after a draw that may have written the image other than as its attachment, of all a
+/// draw reads after it (`Metrics::attachment_read_copy_bytes_after_barrier`), an amount on the
+/// counts line ([`fold_metrics`]).
 pub const ATTACHMENT_READ_COPY_AFTER_BARRIER_CODE: &str =
     "rt-attachment-read-copy-bytes-after-barrier";
 
@@ -2897,9 +2901,9 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         event: &<RtPlatform as Platform>::Event,
         value: u64,
     ) -> bool {
-        if value > 0 {
-            event.restore_signaled_value(value);
-        }
+        // rt's restore raises the event's floor to `value` and cannot fail: a value not above
+        // the floor, 0 among them, changes nothing.
+        event.restore_signaled_value(value);
         true
     }
 
@@ -3150,8 +3154,17 @@ fn texture_copy_plan(
     if desc.sample_count > 1 || desc.storage_mode == rt::StorageMode::Memoryless {
         return None;
     }
-    let raw_fmt = u64::from(desc.pixel_format.as_raw());
-    if (250..=262).contains(&raw_fmt) {
+    // Depth and stencil formats, which a standalone texture's read and write leave out.
+    if matches!(
+        desc.pixel_format,
+        rt::PixelFormat::Depth16Unorm
+            | rt::PixelFormat::Depth32Float
+            | rt::PixelFormat::Stencil8
+            | rt::PixelFormat::Depth24UnormStencil8
+            | rt::PixelFormat::Depth32FloatStencil8
+            | rt::PixelFormat::X32Stencil8
+            | rt::PixelFormat::X24Stencil8
+    ) {
         return None;
     }
     let info = rt.pixel_format_info(u64::from(desc.pixel_format.as_raw()));
@@ -3160,7 +3173,11 @@ fn texture_copy_plan(
         return None;
     }
     let (block_w, block_h, block_d) = if info.flags & 0x400 != 0 {
-        (info.words[1].max(1), info.words[2].max(1), info.words[3].max(1))
+        (
+            info.words[1].max(1),
+            info.words[2].max(1),
+            info.words[3].max(1),
+        )
     } else {
         (1, 1, 1)
     };

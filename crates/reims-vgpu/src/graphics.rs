@@ -84,43 +84,42 @@ use reims_vgpu_graphics::wire::{
     RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR,
     RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS,
     RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE,
-    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_SURFACE_HOLD,
-    RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HEAP_OVER_PAGES,
-    RGFX_FEATURE_HOST_TIME, RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES,
-    RGFX_FEATURE_IMPORT_ADDRESSES, RGFX_FEATURE_IMPORT_ADDRESSES_LATER,
-    RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS, RGFX_FEATURE_MANAGED_AT_COPY,
-    RGFX_FEATURE_MANAGED_AT_OFFSET, RGFX_FEATURE_MANAGED_BUFFER_SLABS,
-    RGFX_FEATURE_MANAGED_TEXTURE_SLABS, RGFX_FEATURE_MESH_PIPELINES, RGFX_FEATURE_OPENCL_MODE,
-    RGFX_FEATURE_PAGES_16K, RGFX_FEATURE_PAGES_BUFFERS, RGFX_FEATURE_PIPELINE_ANSWERS,
-    RGFX_FEATURE_PIPELINE_KEYS, RGFX_FEATURE_POINTER_MOTION, RGFX_FEATURE_POOL,
-    RGFX_FEATURE_POOL_ADDRESSES, RGFX_FEATURE_PRIVATE_BLOCKS, RGFX_FEATURE_PRIVATE_RENDER_STATE,
-    RGFX_FEATURE_RATE_MAPS, RGFX_FEATURE_READ_ONLY_PAGES, RGFX_FEATURE_SCHEDULED_ASK,
-    RGFX_FEATURE_SHARED_EVENT_NAMES, RGFX_FEATURE_SMALL_ID_CHUNKS, RGFX_FEATURE_SUBMIT_ROOM,
-    RGFX_FEATURE_SURFACE_CACHE, RGFX_FEATURE_SURFACE_CACHE_EVERY,
-    RGFX_FEATURE_SURFACE_CACHE_REFUSED, RGFX_FEATURE_SURFACE_DEFERRED,
-    RGFX_FEATURE_SURFACE_DEFERRED_ASK, RGFX_FEATURE_SURFACE_DEFERRED_CARRY,
-    RGFX_FEATURE_SURFACE_ORDER, RGFX_FEATURE_SURFACE_PAGES, RGFX_FEATURE_SURFACE_REFILL,
-    RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA, RGFX_FEATURE_UNCHANGING_PAGES,
-    RGFX_FEATURE_UNSHARED_QUEUES, RGFX_FEATURE_UPLOADS_WRITTEN, RGFX_FEATURE_VT_MESSAGES,
-    RGFX_RESOURCE_ID_CHUNK, RGFX_RESOURCE_ID_CHUNKS, RGFX_STATUS_INVALID_ARGUMENT,
-    RGFX_STATUS_CACHE, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RGFX_STATUS_REFUSED,
-    RGFX_VIDEO_CAPS_CODECS,
-    RGFX_VIDEO_CAPS_OFFSET, RGFX_VIDEO_CAPS_OUTPUT_CACHED, RGFX_VIDEO_CAPS_VERSION,
-    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
-    RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN,
-    RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2,
-    RGFX_VT_STATUS_MALFORMED, RgfxBlockGrant, RgfxBlockRelease, RgfxBufferOverPages,
-    RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted, RgfxColorEntry, RgfxComplete,
-    RgfxDisplayColor, RgfxEventSignalled, RgfxFunctionPointerState, RgfxHeapOverPages,
-    RgfxIcbState, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun, RgfxPipelineAnswersQuery,
-    RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake, RgfxRateMapAnswer,
-    RgfxRateMapState, RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName, RgfxSharedTexture,
-    RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
+    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_STOP_REQUEST,
+    RGFX_FEATURE_EXT_SURFACE_HOLD, RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES,
+    RGFX_FEATURE_HEAP_OVER_PAGES, RGFX_FEATURE_HOST_TIME, RGFX_FEATURE_ICB_SLOTS,
+    RGFX_FEATURE_ICB_SLOTS_IN_PAGES, RGFX_FEATURE_IMPORT_ADDRESSES,
+    RGFX_FEATURE_IMPORT_ADDRESSES_LATER, RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS,
+    RGFX_FEATURE_MANAGED_AT_COPY, RGFX_FEATURE_MANAGED_AT_OFFSET,
+    RGFX_FEATURE_MANAGED_BUFFER_SLABS, RGFX_FEATURE_MANAGED_TEXTURE_SLABS,
+    RGFX_FEATURE_MESH_PIPELINES, RGFX_FEATURE_OPENCL_MODE, RGFX_FEATURE_PAGES_16K,
+    RGFX_FEATURE_PAGES_BUFFERS, RGFX_FEATURE_PIPELINE_ANSWERS, RGFX_FEATURE_PIPELINE_KEYS,
+    RGFX_FEATURE_POINTER_MOTION, RGFX_FEATURE_POOL, RGFX_FEATURE_POOL_ADDRESSES,
+    RGFX_FEATURE_PRIVATE_BLOCKS, RGFX_FEATURE_PRIVATE_RENDER_STATE, RGFX_FEATURE_RATE_MAPS,
+    RGFX_FEATURE_READ_ONLY_PAGES, RGFX_FEATURE_SCHEDULED_ASK, RGFX_FEATURE_SHARED_EVENT_NAMES,
+    RGFX_FEATURE_SMALL_ID_CHUNKS, RGFX_FEATURE_SUBMIT_ROOM, RGFX_FEATURE_SURFACE_CACHE,
+    RGFX_FEATURE_SURFACE_CACHE_EVERY, RGFX_FEATURE_SURFACE_CACHE_REFUSED,
+    RGFX_FEATURE_SURFACE_DEFERRED, RGFX_FEATURE_SURFACE_DEFERRED_ASK,
+    RGFX_FEATURE_SURFACE_DEFERRED_CARRY, RGFX_FEATURE_SURFACE_ORDER, RGFX_FEATURE_SURFACE_PAGES,
+    RGFX_FEATURE_SURFACE_REFILL, RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA,
+    RGFX_FEATURE_UNCHANGING_PAGES, RGFX_FEATURE_UNSHARED_QUEUES, RGFX_FEATURE_UPLOADS_WRITTEN,
+    RGFX_FEATURE_VT_MESSAGES, RGFX_RESOURCE_ID_CHUNK, RGFX_RESOURCE_ID_CHUNKS, RGFX_SCANOUTS_SPAN,
+    RGFX_STATUS_CACHE, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK,
+    RGFX_STATUS_REFUSED, RGFX_VIDEO_CAPS_CODECS, RGFX_VIDEO_CAPS_OFFSET,
+    RGFX_VIDEO_CAPS_OUTPUT_CACHED, RGFX_VIDEO_CAPS_VERSION, RGFX_VIDEO_CODEC_H264,
+    RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE, RGFX_VIDEO_H264_BASELINE,
+    RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10,
+    RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2, RGFX_VT_STATUS_MALFORMED, RgfxBlockGrant,
+    RgfxBlockRelease, RgfxBufferOverPages, RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted,
+    RgfxColorEntry, RgfxComplete, RgfxDisplayColor, RgfxEventSignalled, RgfxFunctionPointerState,
+    RgfxHeapOverPages, RgfxIcbState, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun,
+    RgfxPipelineAnswersQuery, RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake,
+    RgfxRateMapAnswer, RgfxRateMapState, RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName,
+    RgfxSharedTexture, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
 };
 use reims_vgpu_graphics::{
     CompleteAnswer, CompletionPoster, CursorImage, DoorbellAt, Host, Mode, PoolAnswer,
-    PresentAnswer, PrivateAnswer, QueueClaim, RawDoorbell, RingDegradation, Scanout, Screen,
-    VtAnswer, VtLink, VtMessage, VtSurface,
+    PresentAnswer, PrivateAnswer, QueueClaim, RawDoorbell, RingDegradation, Scanout, ScanoutRoom,
+    Screen, VtAnswer, VtLink, VtMessage, VtSurface,
 };
 use reims_vgpu_video::paravirt;
 use reims_vgpu_vulkan::core::host::HostQueue;
@@ -203,8 +202,8 @@ mod present;
 mod read;
 mod rt_window;
 mod sink;
-mod snapshot;
 mod slow_answers;
+mod snapshot;
 mod summary;
 mod trip;
 #[cfg(any(target_os = "linux", windows))]
@@ -396,6 +395,17 @@ pub struct GraphicsConfig {
     /// without one, [`Error::InvalidArgument`] where it holds another count of modes than the
     /// device has displays.
     pub headless_modes: Option<Vec<(u16, u16)>>,
+    /// Which displays are plugged in at the start where the displays have a connected state,
+    /// which the host changes while the device runs ([`GraphicsDevice::set_display_connected`]):
+    /// display `i` where bit `i` is set. `None` is no connected state, as a config made before
+    /// the field has: every display plugged in from the device's start to its end. With one, the
+    /// device offers the guest `RGFX_FEATURE_EXT_DISPLAY_CONNECT`, and the scanouts of displays 1
+    /// and up lie in BAR 5 ([`GraphicsDevice::scanouts`]); a window opens only for a display
+    /// plugged in, display 0's at the start and the others' once the guest has taken the bit
+    /// ([`GraphicsDevice::mmio_write`]). [`Error::InvalidArgument`] for a mask without bit 0
+    /// (display 0 is always plugged in), with a bit at or past the count, on a device of fewer
+    /// than two displays, or for an arm64 guest, whose processes count their displays once.
+    pub connected_displays: Option<u32>,
     /// For the tests: the refresh rate of each display where the device has no window, in
     /// thousandths of a hertz, in place of the headless modes' 60 Hz; `None` is 60 Hz. Each
     /// display's refresh thread paces its refreshes by it from its start.
@@ -491,6 +501,14 @@ fn display_count(config: &GraphicsConfig) -> Result<usize, Error> {
     if config.window.is_none()
         && let Some(modes) = &config.headless_modes
         && modes.len() != count
+    {
+        return Err(Error::InvalidArgument);
+    }
+    if let Some(mask) = config.connected_displays
+        && (count < 2
+            || mask & 1 == 0
+            || mask >> count != 0
+            || config.guest_arch != GuestArch::X86_64)
     {
         return Err(Error::InvalidArgument);
     }
@@ -637,9 +655,12 @@ fn no_pool(given: bool, ranged: bool) -> Option<&'static str> {
 
 /// The reims-graphics device.
 pub struct GraphicsDevice<P: ApiPlatform = DefaultPlatform> {
-    /// The displays' windows, display `i`'s at index `i`, none without them, which close when
-    /// their links drop: before the device.
-    windows: Vec<WindowLink>,
+    /// The displays' windows, display `i`'s at index `i`: `None` for a display without one, and
+    /// for one unplugged ([`GraphicsConfig::connected_displays`]). Each closes when its link
+    /// drops: at its display's unplug, else before the device.
+    windows: Mutex<Vec<Option<WindowLink>>>,
+    /// What a plug or an unplug of a display opens or closes its window with.
+    plugs: Plugs<P>,
     /// The device.
     device: reims_vgpu_graphics::Device,
     /// Each display's guest cursor as the host is told it, display `i`'s at index `i`.
@@ -723,7 +744,7 @@ impl<P: ApiPlatform> std::fmt::Debug for GraphicsDevice<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GraphicsDevice")
             .field("device", &self.device)
-            .field("windows", &self.windows.len())
+            .field("windows", &self.windows.lock().iter().flatten().count())
             .finish()
     }
 }
@@ -775,8 +796,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let pool_host_memory = config.pool_host_memory;
             let size = usize::try_from(reims_vgpu_graphics::REGION_SIZE)
                 .map_err(|_| Error::HostResources)?;
-            let region = (platform.graphics_region(size))
-                .or_else(|| Region::new(size))
+            // A device with a connected state has the scanouts' tail past BAR 2: BAR 5.
+            let tail = match config.connected_displays {
+                Some(_) => usize::try_from(RGFX_SCANOUTS_SPAN).map_err(|_| Error::HostResources)?,
+                None => 0,
+            };
+            let region = (platform.graphics_region(size, tail))
+                .or_else(|| Region::with_tail(size, tail))
                 .ok_or(Error::HostResources)?;
             let region = Arc::new(region);
             // The device the decoder drives, and its caps blob, which the guest bundle reads
@@ -1292,9 +1318,11 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // that orders a guest's CPU writes around such a make (`SURFACE_HOLD`,
             // `decode::surface_cache`'s `shapes`, "The hold"), where it maps the pages at all. Every
             // host offers a display's other rates and paces it at the one the guest sets
-            // (`DISPLAY_RATE`).
+            // (`DISPLAY_RATE`), and asks the guest to shut down where its user stops the VM
+            // (`STOP_REQUEST`).
             let features_ext = RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES
                 | RGFX_FEATURE_EXT_DISPLAY_RATE
+                | RGFX_FEATURE_EXT_STOP_REQUEST
                 | if unified_memory && decoder.surface_pages_available() {
                     RGFX_FEATURE_EXT_SURFACE_HOLD
                 } else {
@@ -1339,6 +1367,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 None => (0..count).map(|_| None).collect(),
             };
             let displays = u32::try_from(count).unwrap_or(u32::MAX);
+            // A window opens at the device's start for each display of a device without a
+            // connected state, and for display 0 of one with it; that device opens the windows of
+            // the others plugged in at the guest's take of DISPLAY_CONNECT
+            // (`open_taken_windows`), so a guest that never takes it shows no window for a display
+            // it does not see.
+            let opens_at_start =
+                |display: usize| display == 0 || config.connected_displays.is_none();
             // Where each window's pointer tells the guest it moved the tablet, several displays'
             // windows tell the guest which one the pointer is over and carry a drag's pointer
             // past their edges, and each window's pointer drives the guest's mouse: the
@@ -1346,62 +1381,103 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let pointer = Arc::new(OnceLock::new());
             let desktop = crate::window::Desktop::new(Arc::clone(&pointer));
             let mut by_display = Vec::with_capacity(count);
-            let mut windows = Vec::new();
+            let mut windows = Vec::with_capacity(count);
+            let mut prepared = Vec::with_capacity(count);
+            let mut slots = Vec::with_capacity(count);
             let mut screens: Vec<Box<dyn Screen>> = Vec::with_capacity(count);
             let mut reads = Vec::with_capacity(count);
             let mut first_shown = None;
             for (display, window_config) in window_configs.into_iter().enumerate() {
-                let (screen, shown): (Arc<dyn Screen>, Arc<Shown>) = match window_config {
-                    Some(mut window_config) => {
-                        crate::window::give_motion(&mut window_config, &pointer);
-                        let id = u32::try_from(display).unwrap_or(u32::MAX);
-                        crate::window::tell_tablet(&mut window_config, id, &pointer);
-                        if displays > 1 {
-                            crate::window::tell_pointer(&mut window_config, id, &pointer);
-                            desktop.give(&mut window_config, id);
-                        }
+                let id = u32::try_from(display).unwrap_or(u32::MAX);
+                // What the display shows, which its window draws and the host's reads read,
+                // whichever window shows it over the device's life: black while the guest drives
+                // nothing on a display after display 0 with a window, as before; a device without
+                // windows draws nothing then.
+                let shown = Arc::new(Shown {
+                    black_undriven: display > 0 && window_config.is_some(),
+                    ..Shown::default()
+                });
+                let window_config = window_config.map(|mut window_config| {
+                    crate::window::give_motion(&mut window_config, &pointer);
+                    crate::window::tell_tablet(&mut window_config, id, &pointer);
+                    if displays > 1 {
+                        crate::window::tell_pointer(&mut window_config, id, &pointer);
+                        desktop.give(&mut window_config, id);
+                    }
+                    window_config
+                });
+                let screen: Arc<dyn Screen> = match &window_config {
+                    Some(window_config) if opens_at_start(display) => {
                         let (link, screen) = WindowScreen::open(
                             &platform,
                             &region,
                             &control.presented[display],
-                            window_config,
+                            window_config.clone(),
                             display.to_u64(),
+                            &shown,
+                        );
+                        log::info!(
+                            target: "reims_vgpu::graphics",
+                            "display {display}'s window opens at the device's start"
                         );
                         by_display.push(Some(link.weak()));
-                        windows.push(link);
-                        let shown = Arc::clone(&screen.shown);
-                        (Arc::new(screen), shown)
+                        windows.push(Some(link));
+                        Arc::new(screen)
+                    }
+                    // A display whose window waits for the guest's take, or a plug, offers the
+                    // mode its window would open for until then.
+                    Some(window_config) => {
+                        by_display.push(None);
+                        windows.push(None);
+                        Arc::new(HeadlessScreen {
+                            shown: Arc::clone(&shown),
+                            mode: headless_mode(window_config.mode),
+                        })
                     }
                     None => {
                         by_display.push(None);
-                        let shown = Arc::new(Shown::default());
-                        let screen = HeadlessScreen {
+                        windows.push(None);
+                        Arc::new(HeadlessScreen {
                             shown: Arc::clone(&shown),
                             mode: headless[display],
-                        };
-                        (Arc::new(screen), shown)
+                        })
                     }
+                };
+                let slot = Arc::new(ScreenSlot::new(screen));
+                let room = match config.connected_displays {
+                    Some(_) => ScanoutRoom::connected(id),
+                    None => ScanoutRoom::split(id, displays),
                 };
                 reads.push(DisplayRead::new(
                     &platform,
                     &region,
                     &shown,
                     &control.presented[display],
-                    Arc::clone(&screen),
-                    displays,
+                    Arc::clone(&slot) as Arc<dyn Screen>,
+                    room,
                 ));
-                first_shown.get_or_insert(shown);
+                if window_config.is_some() {
+                    first_shown.get_or_insert(Arc::clone(&shown));
+                }
                 screens.push(Box::new(SharedScreen {
-                    screen,
+                    screen: Arc::clone(&slot) as Arc<dyn Screen>,
                     cursor: Arc::clone(&cursors[display]),
                 }));
+                prepared.push(window_config);
+                slots.push(DisplaySlot { slot, shown });
             }
             #[cfg(test)]
-            let shown = first_shown.filter(|_| !windows.is_empty());
+            let shown = first_shown;
             #[cfg(not(test))]
             drop(first_shown);
-            let device = reims_vgpu_graphics::Device::with_screens(region, host, screens)
-                .ok_or(Error::HostResources)?;
+            let plug_region = Arc::clone(&region);
+            let device = match config.connected_displays {
+                Some(mask) => {
+                    reims_vgpu_graphics::Device::with_connected_screens(region, host, screens, mask)
+                }
+                None => reims_vgpu_graphics::Device::with_screens(region, host, screens),
+            }
+            .ok_or(Error::HostResources)?;
             // A make in place that lowers a surface's hold word a lock waits on wakes the lock
             // through the control ring's vector (`decode::surface_cache`'s `shapes`, "The hold").
             let waker = device.hold_waker();
@@ -1410,7 +1486,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let _ = pointer.set(device.pointer_link());
             LIVE.fetch_add(1, Ordering::SeqCst);
             Ok(GraphicsDevice {
-                windows,
+                windows: Mutex::new(windows),
+                plugs: Plugs {
+                    platform: Arc::clone(&platform),
+                    region: plug_region,
+                    configs: prepared,
+                    slots,
+                    desktop,
+                    presented: control.presented.clone(),
+                    lock: Mutex::new(()),
+                },
                 device,
                 cursors,
                 ending: Arc::downgrade(&control),
@@ -1465,6 +1550,14 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         }
         pool.grow(length);
         Ok(())
+    }
+
+    /// Asks the guest to shut down (the wire's `STOP_REQUEST`): true where the guest's driver took
+    /// the bit since the last reset, and the device posts the request at display 0's next refresh
+    /// after the driver's start, once; false, with nothing posted, where it did not. A reset
+    /// before the post drops it. Waits for nothing and calls back never.
+    pub fn request_stop(&self) -> bool {
+        self.device.request_stop()
     }
 
     /// The region's first byte: BAR 2's memory, which the host maps into the guest, write-back.
@@ -1575,15 +1668,167 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         u32::try_from(self.reads.len()).unwrap_or(u32::MAX)
     }
 
+    /// Plugs display `display` in (`connected`) or out, on a device made with a connected state
+    /// ([`GraphicsConfig::connected_displays`]). A guest that took
+    /// `RGFX_FEATURE_EXT_DISPLAY_CONNECT` is told at the display's next refresh, with a
+    /// `DISPLAY_CHANGED` of it (`reims-vgpu-graphics`' `Device::set_connected`). Where the device
+    /// has windows, a plug opens the display's window as the device's start opens one, and an
+    /// unplug closes it, asking nothing, as the device's release does: the display offers the
+    /// mode it last offered while it is unplugged, its owed presents are answered at its
+    /// refreshes, and the host's reads of it go on. A plug of a display plugged in, or an unplug
+    /// of one unplugged, does nothing. Any thread, the host's lock held or not; waits for nothing
+    /// (the window opens and closes on the windows' own thread) and calls back never.
+    /// [`Error::InvalidArgument`] for a device without a connected state, a display at or past
+    /// the count, an unplug of display 0, and a plug while the guest has not taken
+    /// `RGFX_FEATURE_EXT_DISPLAY_CONNECT` ([`Self::scanouts_open`]): its driver has not started,
+    /// or does not take display changes, and would not see the display, so no window opens.
+    pub fn set_display_connected(&self, display: u32, connected: bool) -> Result<(), Error> {
+        entry::run(|_| {
+            let plugs = &self.plugs;
+            let _one_at_a_time = plugs.lock.lock();
+            let was = self
+                .device
+                .connected(display)
+                .ok_or(Error::InvalidArgument)?;
+            if self.device.scanouts().is_none() || (display == 0 && !connected) {
+                return Err(Error::InvalidArgument);
+            }
+            if was == connected {
+                return Ok(());
+            }
+            if connected && !self.device.scanouts_open() {
+                return Err(Error::InvalidArgument);
+            }
+            let at = display as usize;
+            // A plug opens the window before the guest is told, so the mode it then asks for is
+            // the window's; an unplug tells the guest before the window closes.
+            if connected {
+                log::info!(target: "reims_vgpu::graphics", "display {at}'s window opens at a plug");
+                self.open_window(at);
+            }
+            (self.device.set_connected(display, connected)).map_err(|_| Error::InvalidArgument)?;
+            if !connected {
+                self.close_window(at);
+            }
+            Ok(())
+        })
+    }
+
+    /// Opens display `at`'s window, where the device has windows, and gives the display's screen
+    /// to it, told what the guest last told the display ([`ScreenSlot::swap`]).
+    fn open_window(&self, at: usize) {
+        let plugs = &self.plugs;
+        let (Some(Some(config)), Some(display)) = (plugs.configs.get(at), plugs.slots.get(at))
+        else {
+            return;
+        };
+        // The window's first mode is its config's until it draws.
+        *display.shown.drawable.lock() = None;
+        let (link, screen) = WindowScreen::open(
+            &plugs.platform,
+            &plugs.region,
+            &plugs.presented[at],
+            config.clone(),
+            at.to_u64(),
+            &display.shown,
+        );
+        plugs.desktop.set_window(at, Some(link.weak()));
+        drop(display.slot.swap(Arc::new(screen), &display.shown));
+        if let Some(window) = self.windows.lock().get_mut(at) {
+            *window = Some(link);
+        }
+    }
+
+    /// Closes display `at`'s window, where it has one open, quietly, as the device's release
+    /// does: the display's screen is the headless one at the mode the window offered last, the
+    /// display's presents are answered at its refreshes, and the window's draws let go of
+    /// theirs as they end.
+    fn close_window(&self, at: usize) {
+        let plugs = &self.plugs;
+        let link = self.windows.lock().get_mut(at).and_then(Option::take);
+        let (Some(link), Some(display)) = (link, plugs.slots.get(at)) else {
+            return;
+        };
+        let headless = HeadlessScreen {
+            shown: Arc::clone(&display.shown),
+            mode: display.slot.screen().mode(),
+        };
+        drop(display.slot.swap(Arc::new(headless), &display.shown));
+        *plugs.presented[at].window.lock() = None;
+        plugs.desktop.set_window(at, None);
+        drop(link);
+    }
+
+    /// The scanouts' memory, which the host maps into the guest as BAR 5
+    /// (`RGFX_PCI_BAR_SCANOUTS`): its first byte, right past the region's `region_size` bytes
+    /// from [`Self::region_base`], and its length, `RGFX_SCANOUTS_SPAN`; `None` for a device
+    /// without a connected state ([`GraphicsConfig::connected_displays`]). It stays mapped until
+    /// the device and its window's GPU work have ended, as the region does. The host maps it
+    /// into the guest only while [`Self::scanouts_open`]. Any thread; waits for nothing.
+    pub fn scanouts(&self) -> Option<(*mut u8, u64)> {
+        self.device.scanouts()
+    }
+
+    /// Whether the guest may reach the scanouts now ([`Self::scanouts`]): from the moment the
+    /// guest's `DRIVER_FEATURES_EXT` write that takes `RGFX_FEATURE_EXT_DISPLAY_CONNECT` returns
+    /// from [`Self::mmio_write`], until its write without the bit or a reset returns. The host
+    /// checks it after each of those calls, and maps BAR 5 while it is true. The scanouts' pages
+    /// stay the host's to the device's release once open, whatever it reads: a host may unmap
+    /// BAR 5 after the call that closed them returns. Any thread; waits for nothing.
+    pub fn scanouts_open(&self) -> bool {
+        self.device.scanouts_open()
+    }
+
+    /// Display `display`'s window while it is open, for the tests' look at it.
+    #[cfg(test)]
+    pub(crate) fn window_of(&self, display: usize) -> Option<Arc<Window>> {
+        let windows = self.windows.lock();
+        windows.get(display)?.as_ref()?.weak().upgrade()
+    }
+
     /// A 32-bit read of BAR 0 at `offset`.
     pub fn mmio_read(&self, offset: u64) -> u32 {
         entry::run(|_| self.device.mmio_read(offset))
     }
 
     /// A 32-bit write of BAR 0 at `offset`. A reset (`STATUS` 0) waits for the command the
-    /// device is taking, which waits for nothing of the host's.
+    /// device is taking, which waits for nothing of the host's. A `DRIVER_FEATURES_EXT` write
+    /// that takes `RGFX_FEATURE_EXT_DISPLAY_CONNECT` opens the windows of the displays after
+    /// display 0 plugged in, before it returns ([`Self::open_taken_windows`]).
     pub fn mmio_write(&self, offset: u64, value: u32) {
-        entry::run(|_| self.device.mmio_write(offset, value));
+        entry::run(|_| {
+            self.device.mmio_write(offset, value);
+            self.open_taken_windows(offset);
+        });
+    }
+
+    /// After a write to BAR 0 at `offset`: where it was `DRIVER_FEATURES_EXT` and the guest has
+    /// taken `RGFX_FEATURE_EXT_DISPLAY_CONNECT` ([`Self::scanouts_open`]), opens the window of
+    /// each display after display 0 that is plugged in and has none, as a plug would. A device
+    /// with a connected state opens them there, not at its start, so a guest whose driver
+    /// never takes the bit (one from before it) sees display 0 alone and shows no window for
+    /// the others. The windows open before the guest's next read, so the modes it asks for are
+    /// theirs; they stay open across a reset, as a plugged-in display's does. Waits for nothing:
+    /// the windows open on their own thread.
+    fn open_taken_windows(&self, offset: u64) {
+        if offset != u64::from(reims_vgpu_graphics::wire::RGFX_REG_DRIVER_FEATURES_EXT)
+            || !self.device.scanouts_open()
+        {
+            return;
+        }
+        let _one_at_a_time = self.plugs.lock.lock();
+        for at in 1..self.reads.len() {
+            let id = u32::try_from(at).unwrap_or(u32::MAX);
+            let plugged = self.device.connected(id) == Some(true);
+            let open = self.windows.lock().get(at).is_some_and(Option::is_some);
+            if plugged && !open {
+                log::info!(
+                    target: "reims_vgpu::graphics",
+                    "display {at}'s window opens at the guest's take of display changes"
+                );
+                self.open_window(at);
+            }
+        }
     }
 
     /// [`Self::mmio_write`], but a `DOORBELL` write of a command queue's ring may answer the
@@ -1595,7 +1840,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// ([`GraphicsControl::downloaded_at_doorbell`]), allocating nothing either. It waits for no
     /// lock but the queues' table, as `mmio_write`'s doorbell does.
     pub fn mmio_write_taking(&self, offset: u64, value: u32) {
-        entry::run(|_| self.device.mmio_write_taking(offset, value));
+        entry::run(|_| {
+            self.device.mmio_write_taking(offset, value);
+            self.open_taken_windows(offset);
+        });
     }
 
     /// A 32-bit write of BAR 4, the doorbell pages, at `offset`, where the host maps it
@@ -1637,28 +1885,45 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         })
     }
 
-    fn quiesce_device(&self) -> Option<Arc<GraphicsControl<P>>> {
-        self.device.quiesce();
+    fn quiesce_device(&self, control: Option<&GraphicsControl<P>>) -> Result<(), Error> {
+        self.quiesce_rings()?;
         if let Some(pool) = &self.pool {
-            pool.quiesce();
+            pool.quiesce()?;
         }
-        let control = self.ending.upgrade()?;
+        let Some(control) = control else {
+            return Ok(());
+        };
         control.pool.wait_idle();
         control.icb_worker.flush();
         let decoder = control.decoder();
         decoder.flush_workers();
         decoder.flush_all_surface_caches(&control.device);
         control.device.wait_idle();
-        Some(control)
+        Ok(())
+    }
+
+    /// The device's stop of its rings and displays ([`reims_vgpu_graphics::Device::quiesce`]),
+    /// refused, with an error line, where its work under way does not end within 5 s.
+    fn quiesce_rings(&self) -> Result<(), Error> {
+        self.device.quiesce().map_err(|why| {
+            log::error!(target: "reims_vgpu::graphics", "snapshot refused: {why}");
+            Error::HostResources
+        })
     }
 
     /// Quiesces the graphics device prior to VM RAM & state snapshotting: pauses VBLANK/rings,
     /// drains pending compiles and workers, flushes dirty device-cached IOSurfaces back to Guest
-    /// RAM, and waits for GPU idle.
+    /// RAM, and waits for GPU idle. Fails (HostResources), with an error line, where the
+    /// device's work under way, ring 0's take and its lanes' jobs, has not ended after 5 s, or
+    /// the pool's takes are still busy after 5 s, leaving the device's quiesce as it found it.
     pub fn quiesce(&self) -> Result<(), Error> {
         entry::run(|_| {
-            let _ = self.quiesce_device();
-            Ok(())
+            let was_quiesced = self.device.is_quiesced();
+            let quiesced = self.quiesce_device(self.ending.upgrade().as_deref());
+            if quiesced.is_err() && !was_quiesced {
+                self.device.unquiesce();
+            }
+            quiesced
         })
     }
 
@@ -1669,18 +1934,54 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         });
     }
 
-    /// Serializes the full graphics device state (device rings/displays/queues, Shared Pool,
-    /// Private Blocks + VRAM, live Metal/Vulkan objects, timeline events, and standalone GPU
-    /// buffers/textures) into a portable byte blob for suspend-to-disk.
+    /// The device's state as a snapshot (the `snapshot` module's `RVGSNAP1` codec), for a save of
+    /// the VM: its registers, rings, displays and queues, the guest's Shared pool's pieces and
+    /// Private blocks with their bytes, recorded live Metal/Vulkan objects and surface pages, and
+    /// the GPU's values a load sets again (`LiveValues`).
+    ///
+    /// Refused, with one error line naming the reason, on a device whose displays have a
+    /// connected state where a display after display 0 is plugged in, or was plugged in while the
+    /// guest held BAR 5 ([`reims_vgpu_graphics::Device::snapshot_refusal`]): a snapshot carries
+    /// neither the displays' connected state nor BAR 5's scanout rooms.
+    ///
+    /// Refused too, with one error line naming the piece or block, where a live pool piece or a
+    /// Private block of the runtime's has no capture of its block: a load would take another
+    /// block for it, at GPU addresses other than those the guest holds. [`Self::snapshot_check`]
+    /// gives these refusals without stopping the device.
+    ///
+    /// Refused, with an error line, where its quiesce is ([`Self::quiesce`]).
+    ///
+    /// The device's quiesce is left as the save found it, so a host that did not quiesce the
+    /// device first finds it running again whatever the answer, and one that did (QEMU's
+    /// migration notifier) ends it itself.
     pub fn snapshot_save(&self) -> Result<Vec<u8>, Error> {
         entry::run(|_| {
-            let t0 = std::time::Instant::now();
-            let control = self.quiesce_device().ok_or(Error::HostResources)?;
+            let was_quiesced = self.device.is_quiesced();
+            let saved = self.snapshot_save_quiesced();
+            if !was_quiesced {
+                self.device.unquiesce();
+            }
+            saved
+        })
+    }
+
+    /// [`Self::snapshot_save`], which leaves the device quiesced.
+    fn snapshot_save_quiesced(&self) -> Result<Vec<u8>, Error> {
+        entry::run(|_| {
+            let control = self.ending.upgrade().ok_or(Error::HostResources)?;
+            let started = control.pool.now();
+            self.quiesce_rings()?;
+            self.snapshot_refusals(&control)?;
+            self.quiesce_device(Some(&control))?;
             let decoder = control.decoder();
 
             let mut device_snapshot = Vec::new();
             self.device.export_snapshot().encode(&mut device_snapshot);
-            let shared_pool = self.pool.as_ref().map(|p| p.export_snapshot()).transpose()?;
+            let shared_pool = self
+                .pool
+                .as_ref()
+                .map(|p| p.export_snapshot())
+                .transpose()?;
             let private_blocks = control.private_blocks.export_snapshot()?;
             let id_chunks = decoder.export_id_chunks();
             let (live_records, surface_pages, standalone_tex_set, presented_surfaces) =
@@ -1716,7 +2017,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 presented_surfaces,
                 live_values,
             };
-            let t_exp = t0.elapsed();
+            let export_time = control.pool.now().saturating_duration_since(started);
             let n_tex = snap.live_values.textures.len();
             let tex_bytes: usize = snap.live_values.textures.iter().map(|(_, b)| b.len()).sum();
             let n_caches = snap.live_values.surface_caches.len();
@@ -1730,8 +2031,12 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             log::info!(
                 target: "reims_vgpu::graphics",
                 "snapshot_save done in {:.2}s (export={:.2}s): total={} B, textures={} ({:.1} MiB), unattached_caches={} ({:.1} MiB)",
-                t0.elapsed().as_secs_f64(),
-                t_exp.as_secs_f64(),
+                control
+                    .pool
+                    .now()
+                    .saturating_duration_since(started)
+                    .as_secs_f64(),
+                export_time.as_secs_f64(),
                 encoded.len(),
                 n_tex,
                 tex_bytes as f64 / (1024.0 * 1024.0),
@@ -1742,8 +2047,39 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         })
     }
 
-    /// Restores the full graphics device state from a snapshot produced by [`Self::snapshot_save`]
-    /// in a fresh host process.
+    /// Whether a save asked now ([`Self::snapshot_save`]) would pass the refusals the device's
+    /// state answers without stopping it, for a host to refuse a save before it stops anything
+    /// (QEMU's migration notifier, at a migration's setup): refused, with the save's error line,
+    /// where a display after display 0 is plugged in, or was plugged in while the guest held BAR 5;
+    /// and where a live pool piece or a Private block has no capture of its block. An early answer,
+    /// not the authority: the save asks every refusal again.
+    /// Waits only for the locks of the state it reads: the pool's and the Private blocks'.
+    pub fn snapshot_check(&self) -> Result<(), Error> {
+        entry::run(|_| {
+            let control = self.ending.upgrade().ok_or(Error::HostResources)?;
+            self.snapshot_refusals(&control)
+        })
+    }
+
+    /// The refusals of a save the device's state answers without stopping it
+    /// ([`Self::snapshot_check`]), in the save's order, each with its error line.
+    fn snapshot_refusals(&self, control: &GraphicsControl<P>) -> Result<(), Error> {
+        if let Some(why) = self.device.snapshot_refusal() {
+            log::error!(target: "reims_vgpu::graphics", "snapshot refused: {why}");
+            return Err(Error::HostResources);
+        }
+        if let Some(pool) = &self.pool {
+            pool.snapshot_check()?;
+        }
+        control.private_blocks.snapshot_check()
+    }
+
+    /// Loads a snapshot [`Self::snapshot_save`] wrote into a device made for it in a new host
+    /// process: the device's state, the pool's pieces and the Private blocks, each block taken
+    /// again at its GPU address and given its bytes, and the recorded live objects and surface
+    /// pages (`LiveLog`). Bytes that are not a snapshot, and a quiesce refused
+    /// ([`Self::quiesce`]), are refused with the device as it was; any later refusal leaves it
+    /// quiesced, and a load that succeeds leaves it running.
     pub fn snapshot_load(&self, data: &[u8]) -> Result<(), Error> {
         entry::run(|_| {
             let snap = snapshot::VgpuSnapshot::decode(data).ok_or(Error::InvalidArgument)?;
@@ -1757,16 +2093,20 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
 
             // Keep device rings and VBLANK paused until full object table replay finishes.
             // Any error below returns without unquiescing so partial restores never report success.
-            self.device.quiesce();
+            self.quiesce_rings()?;
 
             match (&self.pool, &snap.shared_pool) {
                 (Some(pool), Some(ps)) => pool.import_snapshot(ps)?,
                 (None, Some(ps)) if !ps.pieces.is_empty() => return Err(Error::HostResources),
                 _ => {}
             }
-            control.private_blocks.import_snapshot(&snap.private_blocks)?;
+            control
+                .private_blocks
+                .import_snapshot(&snap.private_blocks)?;
 
-            self.device.import_snapshot(&dev_snap).map_err(|_| Error::InvalidArgument)?;
+            self.device
+                .import_snapshot(&dev_snap)
+                .map_err(|_| Error::InvalidArgument)?;
             control
                 .decoder()
                 .set_managed_at_copy(dev_snap.driver_features & RGFX_FEATURE_MANAGED_AT_COPY != 0);
@@ -1804,7 +2144,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 snap.presented_surfaces.clone(),
             );
 
-            // Wait for any replay-time buffer zeroing to finish, then upload exact saved memory!
+            // The replay's zeroing of new buffers ends first, then the saved bytes are written.
             control.device.wait_idle();
             if let (Some(pool), Some(ps)) = (&self.pool, &snap.shared_pool) {
                 pool.restore_bytes(ps)?;
@@ -1836,7 +2176,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     if iosurface_id == 0 {
                         continue;
                     }
-                    let presented = control.presented.get(display).ok_or(Error::InvalidArgument)?;
+                    let presented = control
+                        .presented
+                        .get(display)
+                        .ok_or(Error::InvalidArgument)?;
                     let found = decoder.surface_present(iosurface_id).ok_or_else(|| {
                         log::error!(
                             target: "reims_vgpu::graphics",
@@ -1844,12 +2187,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                         );
                         Error::HostResources
                     })?;
-                    let shown = presented.hold(
-                        found.texture,
-                        found.view,
-                        found.span,
-                        found.queued,
-                    );
+                    let shown = presented.hold(found.texture, found.view, found.span, found.queued);
                     let _ = presented.swap(iosurface_id, Some(shown));
                 }
             }
@@ -1887,7 +2225,7 @@ impl<P: ApiPlatform> Drop for GraphicsDevice<P> {
         // still held stays out, and the source is kept to the exit.
         drop(self.pool.take());
         entry::run(|_| {
-            drop(std::mem::take(&mut self.windows));
+            drop(std::mem::take(&mut *self.windows.lock()));
         });
         // The contexts' Private takes in flight end unanswered, and their workers go, each
         // giving back the block it was taking: none calls the source past the release.
@@ -2325,8 +2663,9 @@ pub(crate) struct Presented<P: Platform> {
     holds: Mutex<Vec<Weak<DisplayHold>>>,
     /// The surface's IOSurface ID, 0 for none.
     surface_id: AtomicU32,
-    /// The window, once it has opened.
-    window: OnceLock<Arc<Window>>,
+    /// The window while it is open: from its opening, at the device's start or its display's
+    /// plug, to its display's unplug ([`GraphicsDevice::set_display_connected`]).
+    window: Mutex<Option<Arc<Window>>>,
     /// A surface of a format the sink cannot draw was logged.
     refused: AtomicBool,
     /// The presents' answers, owed until the device's display shows them.
@@ -2357,7 +2696,7 @@ impl<P: Platform> Presented<P> {
             retired: Mutex::default(),
             holds: Mutex::default(),
             surface_id: AtomicU32::new(0),
-            window: OnceLock::new(),
+            window: Mutex::new(None),
             refused: AtomicBool::new(false),
             formats: Mutex::new(None),
             answers: PresentAnswers::new(now),
@@ -2473,7 +2812,8 @@ impl<P: Platform> Presented<P> {
             Shows::Kept => None,
             Shows::Surface(id, texture) => self.swap(id, texture),
         };
-        match self.window.get() {
+        let window = self.window.lock().clone();
+        match window {
             Some(window) => {
                 self.answers.shown(answer, taken);
                 window.new_frame();
@@ -2563,7 +2903,8 @@ impl<P: Platform> Presented<P> {
             );
         }
         drop(hold);
-        if let Some(window) = self.window.get() {
+        let window = self.window.lock().clone();
+        if let Some(window) = window {
             window.new_frame();
         }
     }
@@ -3491,36 +3832,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         self.decoders.downloaded_at_doorbell(block)
     }
 
-    /// Carries out one stage-3 message under a library entry: from ring 0 an object-lifecycle create
-    /// or destroy, from a command queue's own submission ring a `COMMAND_BUFFER` (or the queue's
-    /// own create and destroy). The decoder's completion and reflection sinks are pointed at that
-    /// ring's completion ring (through `poster`) for the decode, so a buffer's completion handler,
-    /// running on a GPU thread, posts its `CB_COMPLETE` on its queue's ring, and a pipeline
-    /// create's reflection lands on ring 0's, each raising its ring's MSI-X vector. A command
-    /// buffer the host could not carry out owes the guest a completion that no handler will post:
-    /// a stand-in on its queue posts an internal-error one in the queue's order, with the values
-    /// the buffer signalled its shared events to ahead of it
-    /// ([`GraphicsDecoder::stand_in_for_failed`]), else the host posts it onto the queue's ring
-    /// here, at once.
-    ///
-    /// A pipeline or library create is made on the compile pool instead
-    /// ([`Self::start_pipeline`], [`Self::start_library`]), and a command buffer that names a
-    /// pipeline still compiling is begun here all the same, and waits for it on its queue's lane,
-    /// where it is then walked and committed ([`Self::begin_command_buffer`]). An indirect command
-    /// buffer's create is made on the ICB worker ([`Self::start_icb`]), and the destroy of one
-    /// still being made waits for it. A library lookup is answered here
-    /// ([`Self::lookup_library`]).
-    ///
-    /// `bytes` is the message, borrowed, or the device's own copy of a command buffer's
-    /// ([`Host::command_buffer`]), which goes to the buffer's lane as it is, with `claim`, its
-    /// queue's claim on its messages, which a buffer carried out here lets go once begun
-    /// ([`Self::carry_out`]).
-    /// Synchronously replays one recorded stage-3 object creation or persistent mutation
-    /// during [`GraphicsDevice::snapshot_load`] without emitting wire completion replies.
+    /// Carries out one record of an older snapshot's (an object's creation or a change of its
+    /// state, [`snapshot::LogRecord`]) during [`GraphicsDevice::snapshot_load`], on the calling
+    /// thread, posting no answer to the guest.
     fn replay_record(&self, rec: &snapshot::LogRecord) -> Result<(), Error> {
-        let mut decoder = self
-            .decoders
-            .sender(Some(rec.context), Sinks::default());
+        let mut decoder = self.decoders.sender(Some(rec.context), Sinks::default());
         match rec.msg_type {
             snapshot::LOG_TAG_ASSEMBLED_LIBRARY => {
                 let guest_key: Option<decode::LibraryKey> = if rec.bytes.is_empty() {
@@ -3533,11 +3849,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                             .map_err(|_| Error::InvalidArgument)?,
                     )
                 };
-                let job = decoder.prepare_library_bytes(
-                    rec.obj_id,
-                    rec.inline_bytes.clone(),
-                    guest_key,
-                );
+                let job =
+                    decoder.prepare_library_bytes(rec.obj_id, rec.inline_bytes.clone(), guest_key);
                 let made = refusing(|| make_library::<P>(&self.device, &job)).map_err(|raise| {
                     log::error!(
                         target: "reims_vgpu::graphics",
@@ -3581,8 +3894,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     Error::HostResources
                 })?;
                 let seen_from = job.seen_from;
-                let (compiled, _) =
-                    stage::making(|| compile_refusing::<P>(&self.device, job));
+                let (compiled, _) = stage::making(|| compile_refusing::<P>(&self.device, job));
                 let _ = compiled.finish(0);
                 let ok = compiled.is_made();
                 decoder.finish_pipeline_if(compiled, Some(seen_from), || true);
@@ -3706,6 +4018,30 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         }
     }
 
+    /// Carries out one stage-3 message under a library entry: from ring 0 an object-lifecycle create
+    /// or destroy, from a command queue's own submission ring a `COMMAND_BUFFER` (or the queue's
+    /// own create and destroy). The decoder's completion and reflection sinks are pointed at that
+    /// ring's completion ring (through `poster`) for the decode, so a buffer's completion handler,
+    /// running on a GPU thread, posts its `CB_COMPLETE` on its queue's ring, and a pipeline
+    /// create's reflection lands on ring 0's, each raising its ring's MSI-X vector. A command
+    /// buffer the host could not carry out owes the guest a completion that no handler will post:
+    /// a stand-in on its queue posts an internal-error one in the queue's order, with the values
+    /// the buffer signalled its shared events to ahead of it
+    /// ([`GraphicsDecoder::stand_in_for_failed`]), else the host posts it onto the queue's ring
+    /// here, at once.
+    ///
+    /// A pipeline or library create is made on the compile pool instead
+    /// ([`Self::start_pipeline`], [`Self::start_library`]), and a command buffer that names a
+    /// pipeline still compiling is begun here all the same, and waits for it on its queue's lane,
+    /// where it is then walked and committed ([`Self::begin_command_buffer`]). An indirect command
+    /// buffer's create is made on the ICB worker ([`Self::start_icb`]), and the destroy of one
+    /// still being made waits for it. A library lookup is answered here
+    /// ([`Self::lookup_library`]).
+    ///
+    /// `bytes` is the message, borrowed, or the device's own copy of a command buffer's
+    /// ([`Host::command_buffer`]), which goes to the buffer's lane as it is, with `claim`, its
+    /// queue's claim on its messages, which a buffer carried out here lets go once begun
+    /// ([`Self::carry_out`]).
     fn handle_stage3(
         self: &Arc<Self>,
         poster: &CompletionPoster,
@@ -6480,33 +6816,156 @@ impl Screen for SharedScreen {
     }
 }
 
+/// A display's screen, which a plug or an unplug of the display swaps
+/// ([`GraphicsDevice::set_display_connected`]): its window's while the window is open, else the
+/// headless one. Each call goes to the screen it holds now, under its lock, and a swap tells the
+/// new screen what the guest last told the display under the same lock, so nothing the guest
+/// tells the display between the two is lost.
+struct ScreenSlot {
+    state: Mutex<SlotState>,
+}
+
+/// [`ScreenSlot`]'s state.
+struct SlotState {
+    /// The screen.
+    screen: Arc<dyn Screen>,
+    /// The guest's cursor image, as last told; `None` for none.
+    image: Option<CursorImage>,
+    /// Where the guest last put its cursor, and whether it shows it, once told.
+    moved: Option<(i32, i32, bool)>,
+    /// Whether the display's panel is on, once told.
+    on: Option<bool>,
+}
+
+impl ScreenSlot {
+    /// The slot holding `screen`, told nothing yet.
+    fn new(screen: Arc<dyn Screen>) -> ScreenSlot {
+        ScreenSlot {
+            state: Mutex::new(SlotState {
+                screen,
+                image: None,
+                moved: None,
+                on: None,
+            }),
+        }
+    }
+
+    /// The screen it holds now.
+    fn screen(&self) -> Arc<dyn Screen> {
+        Arc::clone(&self.state.lock().screen)
+    }
+
+    /// Holds `screen` in place of the one it held, which it returns, having told it the scanout
+    /// `shown` keeps, the guest's cursor and the display's panel as the guest last told them.
+    fn swap(&self, screen: Arc<dyn Screen>, shown: &Shown) -> Arc<dyn Screen> {
+        let mut state = self.state.lock();
+        let scanout = *shown.scanout.lock();
+        screen.scanout(scanout);
+        if let Some(image) = &state.image {
+            screen.cursor_image(Some(image.clone()));
+        }
+        if let Some((x, y, visible)) = state.moved {
+            screen.cursor_moved(x, y, visible);
+        }
+        if let Some(on) = state.on {
+            screen.power(on);
+        }
+        std::mem::replace(&mut state.screen, screen)
+    }
+}
+
+impl Screen for ScreenSlot {
+    fn mode(&self) -> Mode {
+        self.state.lock().screen.mode()
+    }
+
+    fn rates(&self) -> Vec<u32> {
+        self.state.lock().screen.rates()
+    }
+
+    fn fixed_rate(&self) -> Option<u32> {
+        self.state.lock().screen.fixed_rate()
+    }
+
+    fn scanout(&self, scanout: Option<Scanout>) {
+        self.state.lock().screen.scanout(scanout);
+    }
+
+    fn present(&self) {
+        self.state.lock().screen.present();
+    }
+
+    fn cursor_image(&self, image: Option<CursorImage>) {
+        let mut state = self.state.lock();
+        state.image.clone_from(&image);
+        state.screen.cursor_image(image);
+    }
+
+    fn cursor_moved(&self, x: i32, y: i32, visible: bool) {
+        let mut state = self.state.lock();
+        state.moved = Some((x, y, visible));
+        state.screen.cursor_moved(x, y, visible);
+    }
+
+    fn power(&self, on: bool) {
+        let mut state = self.state.lock();
+        state.on = Some(on);
+        state.screen.power(on);
+    }
+}
+
+/// A display's screen ([`ScreenSlot`]) and what it shows, which every screen it holds shares.
+struct DisplaySlot {
+    slot: Arc<ScreenSlot>,
+    shown: Arc<Shown>,
+}
+
+/// What a plug or an unplug of a display opens or closes its window with
+/// ([`GraphicsDevice::set_display_connected`]).
+struct Plugs<P: ApiPlatform> {
+    /// The platform the windows' sinks draw on.
+    platform: Arc<P>,
+    /// The device's region, whose scanouts the sinks import.
+    region: Arc<Region>,
+    /// Each display's window's config as the device's start prepared it (its pointer, tablet and
+    /// desktop callbacks given), display `i`'s at index `i`; `None` for a device without windows.
+    configs: Vec<Option<WindowConfig>>,
+    /// Each display's screen and what it shows.
+    slots: Vec<DisplaySlot>,
+    /// The guest's desktop, which a drag crosses through the displays' windows.
+    desktop: Arc<crate::window::Desktop>,
+    /// Each display's presented surfaces.
+    presented: Vec<Arc<Presented<P>>>,
+    /// Held through a plug or an unplug, so they run one at a time.
+    lock: Mutex<()>,
+}
+
 impl WindowScreen {
     /// The window of the display on `port` (its id) over `region`, opened with its sink on
     /// `platform` where the platform draws one (no sink: the window never opens), and the screen
-    /// over it. The window is titled as the port's, and opens on the port's host screen
-    /// (`reims-vgpu-window`'s `handle::title` and `screens::screen_for_port`).
+    /// over it, which draws what `shown` keeps. The window is titled as the port's, and opens on
+    /// the port's host screen (`reims-vgpu-window`'s `handle::title` and
+    /// `screens::screen_for_port`).
     fn open<P: ApiPlatform>(
         platform: &Arc<P>,
         region: &Arc<Region>,
         presented: &Arc<Presented<P>>,
         mut config: WindowConfig,
         port: u64,
+        shown: &Arc<Shown>,
     ) -> (WindowLink, WindowScreen) {
         config.keeps_its_size = true;
         let first = config.mode.unwrap_or((1920, 1080));
         let window = Window::new(config, port, reims_vgpu_window::handle::title(port));
         window.offered_mode(first.0, first.1);
-        let shown = Arc::new(Shown {
-            black_undriven: port > 0,
-            ..Shown::default()
-        });
+        let shown = Arc::clone(shown);
         // The sink is attached before the host's screens are asked for: on Linux the first
         // window's attach starts the windows' UI thread, which chooses the window system the
         // windows open through by the sink's GPU (`reims_vgpu_window::winsys`).
         if let Some(sink) = scanout_sink(platform, region, &shown, presented) {
             window.attach(sink);
             // Presents wait for the window's draw only where it has a sink to draw them.
-            let _ = presented.window.set(Arc::clone(&window));
+            *presented.window.lock() = Some(Arc::clone(&window));
         }
         // In the crate's tests the display runs at 60 Hz, asking the host for no screen: on Linux
         // the ask starts the windows' UI thread where no attach did.

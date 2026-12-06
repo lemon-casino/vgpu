@@ -664,6 +664,10 @@ struct Context {
 	HevcLast hevc_last{};
 	// An encode context's frames' places in display order (placeOf).
 	EncodeOrder order{};
+	// An HEVC encode context's source size (width << 16 | height), and whether it codes the alpha
+	// layer of an HEVC-with-alpha stream (hevcAlphaLayer), both as of its last frame sent.
+	std::atomic<uint32_t> hevc_size{0};
+	std::atomic<bool> hevc_alpha{false};
 	// Whether its first output surface's layout was logged (outputSaid).
 	std::atomic<bool> output_said{false};
 };
@@ -1537,6 +1541,9 @@ constexpr size_t kHevcPoc = 0x004, kHevcSource = 0x010, kHevcNalType = 0x33c, kH
 // none): its sps_max_sub_layers_minus1 at +0x4, and its sps_max_num_reorder_pics of each sub-layer
 // from +0xf3c, a word each.
 constexpr size_t kHevcSps = 0x320, kHevcSpsSubLayers = 0x004, kHevcSpsReorder = 0xf3c;
+// Two words the plug-in writes in each colour layer's command, 3 and 0x0101, and leaves 0 in an
+// HEVC-with-alpha stream's alpha layer's (hevcAlphaLayer); what they mean is not known.
+constexpr size_t kHevcField3cc = 0x3cc, kHevcField42c = 0x42c;
 
 // Whether the plug-in's HEVC stream codes frames out of display order, as the SPS an IRAP
 // picture's parameters `P` name says (kHevcSps): its highest sub-layer's reorder count above 0,
@@ -1604,6 +1611,18 @@ bool encodeHevcSettings(const uint8_t *P, IOSurfaceRef source, RgfxVideoEncodeSe
 	return true;
 }
 
+// Whether the HEVC encode of parameters `P` from `source` codes the alpha layer of an HEVC-with-
+// alpha stream. **Measured** (macOS 26.7.3's plug-in, 2026-12-06): AVAssetWriter's HEVC with
+// alpha opens two encode contexts, the colour one fed '420v' surfaces and the alpha one '420f'
+// surfaces (the alpha plane as luma), and the alpha one's P+0x3cc and +0x42c are 0 where every
+// colour context's seen, plain HEVC's too, holds 3 and 0x0101. (+0x3d0, 0x1b in a colour
+// context's, the plug-in leaves unwritten in the alpha one's: 0 mostly, stale bytes now and then.)
+bool hevcAlphaLayer(const uint8_t *P, IOSurfaceRef source)
+{
+	return IOSurfaceGetPixelFormat(source) == '420f' && u32At(P, kHevcField3cc) == 0 &&
+	       u32At(P, kHevcField42c) == 0;
+}
+
 // Commits the HEVC encode of parameters `P` on `context`'s session: its work on the host, or null
 // where it could not be sent.
 void *encodeHevcFrame(Context *context, const uint8_t *P)
@@ -1622,6 +1641,8 @@ void *encodeHevcFrame(Context *context, const uint8_t *P)
 	e.source = source;
 	if (!encodeHevcSettings(P, source, &e.settings))
 		return nullptr;
+	context->hevc_size = e.settings.width << 16 | e.settings.height;
+	context->hevc_alpha = hevcAlphaLayer(P, source);
 	// An IRAP picture (BLA, IDR or CRA) the plug-in asks for is a keyframe; the host makes no other.
 	const uint32_t nal = u32At(P, kHevcNalType);
 	e.forceKeyframe = nal >= 16 && nal <= 21;
@@ -1700,6 +1721,77 @@ uint64_t hevcAccessUnit(const uint8_t *in, uint64_t size, uint8_t *out, uint64_t
 	return slices ? written : 0;
 }
 
+// What withAlphaVps did with an access unit: its VPS written as two layers; its VPS left as the
+// host wrote it, of a form not written again, or with no room for the one written again; or no VPS
+// of layer 0 in it.
+enum class AlphaVps { kWritten, kOtherForm, kNoRoom, kNone };
+
+// An HEVC-with-alpha stream's VPS. The plug-in makes the stream of two contexts' access units,
+// the colour one's as layer 0 and the alpha one's as layer 1 (it rewrites their NAL units' layer
+// IDs), and takes the stream's VPS from the colour one's as the host wrote it: of one layer, which
+// a decoder reads as no alpha, every pixel opaque, a real Mac's too. The access unit `au` (`size`
+// bytes of `room`, each NAL unit after a 4-byte start code, as hevcAccessUnit writes it) with its
+// VPS written as a two-layer one (h265::alphaVps), `size` its new size; what it did, `size` left
+// as it was where it holds no VPS of layer 0, its VPS has no SPS of layer 0 beside it or is of a
+// form not written again, or the new one does not fit.
+AlphaVps withAlphaVps(uint8_t *au, uint64_t &size, uint64_t room)
+{
+	struct Unit {
+		uint64_t begin = 0, end = 0;
+	} vps, sps;
+	for (uint64_t i = 0; i + 4 + 2 <= size;) {
+		const uint64_t begin = i + 4;
+		uint64_t end = begin;
+		while (end + 4 <= size && !(au[end] == 0 && au[end + 1] == 0 && au[end + 2] == 0 &&
+		                            au[end + 3] == 1))
+			end++;
+		if (end + 4 > size)
+			end = size;
+		const uint32_t type = (au[begin] >> 1) & 0x3f;
+		const uint32_t layer = (au[begin] & 1) << 5 | au[begin + 1] >> 3;
+		Unit *unit = layer != 0 ? nullptr : type == 32 ? &vps : type == 33 ? &sps : nullptr;
+		if (unit && unit->end == 0)
+			*unit = {begin, end};
+		i = end;
+	}
+	std::vector<uint8_t> made;
+	if (vps.end == 0)
+		return AlphaVps::kNone;
+	if (sps.end == 0 ||
+	    !rgfx::video::h265::alphaVps(au + vps.begin, vps.end - vps.begin, au + sps.begin,
+	                                 sps.end - sps.begin, made))
+		return AlphaVps::kOtherForm;
+	// `made` is the VPS after its own start code, in place of the old one's.
+	const uint64_t from = vps.begin - 4, grown = size - (vps.end - from) + made.size();
+	if (grown > room)
+		return AlphaVps::kNoRoom;
+	memmove(au + from + made.size(), au + vps.end, size - vps.end);
+	memcpy(au + from, made.data(), made.size());
+	size = grown;
+	return AlphaVps::kWritten;
+}
+
+// Whether HEVC encode context `c` codes the colour layer of an HEVC-with-alpha stream: it codes
+// no alpha layer itself, and a live HEVC encode context of its source size codes one beside it.
+// The plug-in takes the stream's VPS from the colour layer's access unit alone, so the alpha
+// layer's is left as the host wrote it, and so is a lone context's, whatever hevcAlphaLayer said.
+// Nothing but the size pairs the two: a plain HEVC encode of that size beside such a stream is
+// taken for its colour layer too (docs/video/bugs.md, B104). The other contexts are read as of
+// their last frames sent: the colour layer's first access unit finds its alpha layer because the
+// plug-in sends each frame's alpha layer before its colour layer.
+bool hevcWithAlpha(const Context *c)
+{
+	if (c->hevc_alpha)
+		return false;
+	const uint32_t size = c->hevc_size;
+	std::lock_guard<std::mutex> hold(g_sessionLock);
+	for (const Context *other : g_sessions)
+		if (other != c && other->function_id == kFunctionEncode && other->sub_id == kEncodeHevc &&
+		    other->hevc_alpha && other->hevc_size == size)
+			return true;
+	return false;
+}
+
 // Publishes the done HEVC encode of token `t` to the plug-in: its access unit at the start of the
 // bitstream pool's buffer (hevcAccessUnit), and its length as the words at +0x3a0 (0) and +0x3a8.
 // A frame the host did not encode, or whose access unit does not fit, publishes a length of 0,
@@ -1714,8 +1806,20 @@ void publishHevcEncoded(Token *t)
 	const bool done = rgfx::video::encodeResult(t->work, &result, &bytes) &&
 	                  result.status == RGFX_VIDEO_ENCODE_OK && result.bitstream_size > 0 &&
 	                  bitstreamBuffer(t->encode->driver, kHevcBitstreamPool, 0, &buffer, &room);
-	const uint64_t size =
+	uint64_t size =
 	    done ? hevcAccessUnit(bytes, result.bitstream_size, const_cast<uint8_t *>(buffer), room) : 0;
+	if (size > 0 && hevcWithAlpha(t->encode)) {
+		// Logged once a process for each outcome, at the first access unit with a VPS of that
+		// outcome; an access unit with no VPS logs nothing.
+		const AlphaVps did = withAlphaVps(const_cast<uint8_t *>(buffer), size, room);
+		static std::atomic<bool> said[3];
+		static const char *const outcome[3] = {
+		    "written with its alpha layer", "left of one layer: of a form not written again",
+		    "left of one layer: the bitstream buffer has no room for the one written again"};
+		if (did != AlphaVps::kNone && !said[(int)did].exchange(true))
+			os_log(rgfxLog(), "RGFX: video: an HEVC-with-alpha stream's VPS %{public}s",
+			       outcome[(int)did]);
+	}
 	if (size == 0) {
 		t->encode->encode_failed = true;
 		static std::atomic<bool> said;

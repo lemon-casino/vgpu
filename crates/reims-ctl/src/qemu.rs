@@ -76,9 +76,12 @@
 //!   for. The guest drives it with the kexts reims-ctl puts in the VM's OpenCore image. Its
 //!   BAR 2, the library's region, is 1 GiB below 4 GiB, which macOS gives an address only where
 //!   q35 leaves room there, so the machine keeps 1 GiB of RAM below 4 GiB
-//!   (`max-ram-below-4g=1G`): with more, the guest's kext finds no region. It has as many
-//!   displays as the VM's settings give, its `displays`, named only above one, the device's own
-//!   count, since a QEMU built before the property refuses it. Each display opens in a window of
+//!   (`max-ram-below-4g=1G`): with more, the guest's kext finds no region. On an x86-64 VM it
+//!   has the four displays the device takes, `displays=4`, the VM's count of them plugged in at
+//!   the start, its `connected` ([`crate::vm::Display::qemu_connected`]), which `reims-ctl
+//!   displays` changes while the VM runs; the guest's kext sees the others unplugged, and they
+//!   scan out in the device's BAR 5. On an arm64 VM it has as many displays as the VM's
+//!   settings give, its `displays`, named only above one. Each display opens in a window of
 //!   the library's at its size of the resolution ([`crate::vm::Display::qemu_resolution`], the
 //!   device's `resolution`: one size for every window, or one for each, comma-separated, each
 //!   comma doubled on QEMU's line; 1920x1080 by default) and follows its window's size at the
@@ -132,7 +135,7 @@
 //! keyboard, the tablet and up to four host devices ([`crate::usb::devices_max`]).
 
 use crate::host::{Host, Os, Profile};
-use crate::vm::{DiskCache, DiskController, Graphics, Vm};
+use crate::vm::{DISPLAYS_MAX, DiskCache, DiskController, Graphics, Vm};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -164,7 +167,7 @@ pub struct RunDir {
 
 /// The directories `vm`'s QEMU writes into that a start makes first: with its logs on, the logs
 /// directory, which its serial console's log goes in (`-serial file:`), and the QMP socket's
-/// where it is outside the VM's directory ([`crate::vm::qmp_socket_in`]). QEMU makes neither,
+/// where it is outside the VM's directory ([`Vm::qmp_socket_made`]). QEMU makes neither,
 /// and ends as it starts where one is missing.
 pub fn run_dirs(vm: &Vm) -> Vec<RunDir> {
     let mut dirs = Vec::new();
@@ -174,7 +177,7 @@ pub fn run_dirs(vm: &Vm) -> Vec<RunDir> {
             private: false,
         });
     }
-    let sock = vm.qmp_socket();
+    let sock = vm.qmp_socket_made();
     if let Some(d) = sock.parent().filter(|d| *d != vm.dir) {
         dirs.push(RunDir {
             path: d.to_path_buf(),
@@ -604,16 +607,16 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     }
     push(&["-vga", "none"]);
     let gfx = match graphics {
-        // The displays only above one, and the windows' first sizes only where they are not the
-        // device's own, 1920x1080: a QEMU built before either property refuses it.
+        // Every display the device takes, with the VM's count plugged in at the start, which
+        // `reims-ctl displays` changes while it runs; and the windows' first sizes only where they
+        // are not the device's own, 1920x1080.
         Graphics::ReimsVgpu => format!(
-            "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile={}{}{}",
+            "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,romfile={},displays={DISPLAYS_MAX},\
+             connected={}{}",
             optp(&ctx.graphics_rom),
+            c.display.qemu_connected(),
             c.display
-                .qemu_displays()
-                .map_or(String::new(), |n| format!(",displays={n}")),
-            c.display
-                .qemu_resolution()
+                .qemu_resolution_of(DISPLAYS_MAX)
                 .map_or(String::new(), |r| format!(",resolution={}", opt(&r)))
         ),
         Graphics::VmwareSvga => "vmware-svga,id=gfx,bus=pcie.0,addr=0x4".into(),
@@ -912,7 +915,7 @@ fn common(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     push(&["-monitor", "none"]);
     push(&[
         "-qmp",
-        &format!("unix:{},server=on,wait=off", optp(&vm.qmp_socket())),
+        &format!("unix:{},server=on,wait=off", optp(&vm.qmp_socket_made())),
     ]);
     push(&["-trace", SHUTDOWN_TRACE]);
     push(&["-pidfile", &vm.pidfile().to_string_lossy()]);
@@ -1112,6 +1115,7 @@ pub(crate) mod tests {
     /// The arm64 command line after `head`, with the xHCI controller's ports where the host is
     /// Linux, which alone gives the VM USB devices.
     fn arm64_command_line(head: &[&str], linux: bool) -> Vec<String> {
+        let qmp = qmp_arg();
         let rest = [
             "-smp",
             "4",
@@ -1148,7 +1152,7 @@ pub(crate) mod tests {
             "-monitor",
             "none",
             "-qmp",
-            "unix:/vms/t/qmp.sock,server=on,wait=off",
+            qmp.as_str(),
             "-trace",
             "qemu_system_shutdown_request",
             "-pidfile",
@@ -1391,6 +1395,14 @@ pub(crate) mod tests {
             .any(|w| w.iter().zip(pair).all(|(a, b)| a == b))
     }
 
+    /// `-qmp`'s value for the VM these tests make, in `/vms/t`, as [`unix_paths`] gives it:
+    /// `unix:/vms/t/qmp.sock,server=on,wait=off`, and on Windows its socket in the runtime
+    /// directory, as every VM's is there (`vm::qmp_socket_outside`).
+    fn qmp_arg() -> String {
+        let socket = q35_vm().qmp_socket_made();
+        unix_paths(&[format!("unix:{},server=on,wait=off", optp(&socket))]).remove(0)
+    }
+
     /// `args` with the `/` these tests' paths have where Windows joins the VM's paths with `\`.
     fn unix_paths(args: &[String]) -> Vec<String> {
         args.iter()
@@ -1410,6 +1422,7 @@ pub(crate) mod tests {
     fn q35_on_linux_is_this_command_line() {
         let inv = invocation(&q35_vm(), &ctx(linux())).unwrap();
         let osk = format!("isa-applesmc,osk={OSK}");
+        let qmp = qmp_arg();
         let want = [
             "-name",
             "t",
@@ -1462,7 +1475,7 @@ pub(crate) mod tests {
             "none",
             "-device",
             "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,\
-             romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom",
+             romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,displays=4,connected=1",
             "-device",
             "qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7",
             "-device",
@@ -1486,7 +1499,7 @@ pub(crate) mod tests {
             "-monitor",
             "none",
             "-qmp",
-            "unix:/vms/t/qmp.sock,server=on,wait=off",
+            qmp.as_str(),
             "-trace",
             "qemu_system_shutdown_request",
             "-pidfile",
@@ -1601,7 +1614,7 @@ pub(crate) mod tests {
             &[
                 "-device",
                 "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,\
-                 romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom",
+                 romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,displays=4,connected=1",
             ],
             &[
                 "-device",
@@ -1617,7 +1630,7 @@ pub(crate) mod tests {
             &["-device", "ich9-intel-hda,id=hda,addr=0x1b"],
             &["-device", "hda-output,bus=hda.0,audiodev=snd0"],
             &["-display", "none"],
-            &["-qmp", "unix:/vms/t/qmp.sock,server=on,wait=off"],
+            &["-qmp", &qmp_arg()],
             &["-trace", "qemu_system_shutdown_request"],
             &["-pidfile", "/vms/t/qemu.pid"],
         ] {
@@ -2808,7 +2821,8 @@ pub(crate) mod tests {
             &[
                 "-device",
                 "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,\
-                 romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,resolution=2560x1600",
+                 romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,displays=4,connected=1,\
+                 resolution=2560x1600",
             ],
             &["-display", "none"],
         ] {
@@ -2832,8 +2846,9 @@ pub(crate) mod tests {
             "{a:?}"
         );
         assert!(
-            a.iter()
-                .any(|x| x.ends_with(",romfile=/a,,b/ReimsGraphics.rom,resolution=2560x1600")),
+            a.iter().any(|x| x.ends_with(
+                ",romfile=/a,,b/ReimsGraphics.rom,displays=4,connected=1,resolution=2560x1600"
+            )),
             "{a:?}"
         );
         // At the device's own size, 1920x1080, the window's size is left to it.
@@ -2844,8 +2859,11 @@ pub(crate) mod tests {
                 .any(|x| x.starts_with("reims-graphics-pci,") && !x.contains("resolution")),
             "{a:?}"
         );
-        // One display, the device's own, names none.
-        assert!(!a.iter().any(|x| x.contains("displays")), "{a:?}");
+        // One display still names the four the device takes, with display 0 plugged in.
+        assert!(
+            a.iter().any(|x| x.ends_with(",displays=4,connected=1")),
+            "{a:?}"
+        );
         // VMware SVGA keeps the machine's RAM below 4 GiB as it was.
         vm.config.graphics = Some(Graphics::VmwareSvga);
         let a = invocation(&vm, &ctx(linux())).unwrap().args;
@@ -2869,16 +2887,17 @@ pub(crate) mod tests {
         let mut vm = q35_vm();
         vm.config.display.count = 2;
         let rom = "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,\
-                   romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,displays=2";
+                   romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,displays=4,connected=3";
         vm.config.display.resolution = "2560x1440".into();
         let one = format!("{rom},resolution=2560x1440");
         assert_eq!(gfx(&vm, &ctx(linux())), one);
         vm.config.display.resolution = "2560x1440,2560x1440".into();
         assert_eq!(gfx(&vm, &ctx(linux())), one);
+        // The x86-64 device's displays past the VM's open at display 0's size when plugged in.
         vm.config.display.resolution = "2560x1440,1920x1080".into();
         assert_eq!(
             gfx(&vm, &ctx(linux())),
-            format!("{rom},resolution=2560x1440,,1920x1080")
+            format!("{rom},resolution=2560x1440,,1920x1080,,2560x1440,,2560x1440")
         );
         let mut arm = arm64_vm();
         arm.config.display.count = 2;
@@ -2889,20 +2908,21 @@ pub(crate) mod tests {
         );
     }
 
-    /// A VM of several displays gives reims-vgpu's device their count, and nothing else of the
-    /// command changes: the resolution is every window's first size, and borderless every
+    /// An x86-64 VM's reims-vgpu device has every display it takes, the VM's count of them
+    /// plugged in at the start (`connected`, display i at bit i), and nothing else of the command
+    /// changes with the count: the resolution is every window's first size, and borderless every
     /// window's, as for one display. VMware SVGA has one display, whatever the count.
     #[test]
     fn reims_vgpu_has_the_vms_displays() {
         let one = invocation(&q35_vm(), &ctx(linux())).unwrap();
         let mut vm = q35_vm();
-        for n in 2..=DISPLAYS_MAX {
+        for (n, mask) in [(1, 1), (2, 3), (3, 7), (4, 15)] {
             vm.config.display.count = n;
             let inv = invocation(&vm, &ctx(linux())).unwrap();
             let mut want = one.clone();
             for a in &mut want.args {
                 if a.starts_with("reims-graphics-pci,") {
-                    a.push_str(&format!(",displays={n}"));
+                    *a = a.replace(",connected=1", &format!(",connected={mask}"));
                 }
             }
             assert_eq!(inv, want, "{n}");
@@ -2917,7 +2937,7 @@ pub(crate) mod tests {
                     "-device",
                     "reims-graphics-pci,id=gfx,bus=pcie.0,addr=0x4,\
                      romfile=/d/firmware/ReimsGraphics-0123456789abcdef.rom,displays=4,\
-                     resolution=2560x1600"
+                     connected=15,resolution=2560x1600"
                 ]
             ),
             "{:?}",
@@ -2986,21 +3006,33 @@ pub(crate) mod tests {
     /// The printed script makes the directories QEMU writes into before it runs QEMU, as a start
     /// does, so it runs as printed on a VM that has never started: with its logs on, the logs
     /// directory, which `-serial file:` names and QEMU does not make; and a QMP socket's outside
-    /// the VM's directory, the user's alone. With its logs off and the socket in the VM's
-    /// directory, it makes none.
+    /// the VM's directory, the user's alone, which on Windows every VM's is
+    /// (`vm::qmp_socket_outside`). With its logs off and the socket in the VM's directory, it
+    /// makes none.
     #[test]
     fn the_printed_script_makes_the_directories_qemu_writes_into() {
         let ctx = ctx(linux());
         let mut vm = q35_vm();
+        // The socket's directory's line, where it is outside the VM's directory.
+        let runtime = |vm: &Vm| {
+            let sock = vm.qmp_socket_made();
+            let d = sock.parent().unwrap().to_path_buf();
+            (d != vm.dir).then(|| format!("mkdir -p -m 700 {}\n", quote(&d.to_string_lossy())))
+        };
+        assert_eq!(runtime(&vm).is_some(), cfg!(windows));
         let script = invocation(&vm, &ctx).unwrap().shell_script("hello");
-        assert!(!script.contains("mkdir"), "{script}");
+        let rt = runtime(&vm).unwrap_or_default();
+        assert!(
+            script.starts_with(&format!("#!/bin/sh\n# hello\n{rt}unset ")),
+            "{script}"
+        );
         vm.config.logs.enabled = true;
         let inv = invocation(&vm, &ctx).unwrap();
         assert!(has(&inv.args, &["-serial", "file:/vms/t/logs/serial.log"]));
         let script = inv.shell_script("hello");
         // The logs directory as the host joins it: `/vms/t/logs`, and on Windows `/vms/t\logs`.
         let want = format!(
-            "#!/bin/sh\n# hello\nmkdir -p {}\nunset ",
+            "#!/bin/sh\n# hello\nmkdir -p {}\n{rt}unset ",
             quote(&vm.logs_dir().to_string_lossy())
         );
         assert!(script.starts_with(&want), "{script}");
@@ -3008,16 +3040,13 @@ pub(crate) mod tests {
             assert!(script.contains("\nmkdir -p /vms/t/logs\n"), "{script}");
         }
         // A VM whose directory leaves no room for its socket's path has the socket in the
-        // runtime directory (vm::qmp_socket_in).
+        // runtime directory (vm::qmp_socket_in), on every host.
         vm.dir = PathBuf::from(format!("/vms/{}", "t".repeat(100)));
-        let sock = vm.qmp_socket();
-        let runtime = sock.parent().unwrap();
-        assert_ne!(runtime, vm.dir);
+        let rt = runtime(&vm).expect("a socket outside the VM's directory");
         let script = invocation(&vm, &ctx).unwrap().shell_script("hello");
         let want = format!(
-            "\n# hello\nmkdir -p {}\nmkdir -p -m 700 {}\nunset ",
+            "\n# hello\nmkdir -p {}\n{rt}unset ",
             quote(&vm.logs_dir().to_string_lossy()),
-            quote(&runtime.to_string_lossy())
         );
         assert!(script.contains(&want), "{script}");
     }

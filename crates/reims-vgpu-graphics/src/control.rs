@@ -395,7 +395,9 @@ pub(crate) fn complete(seqno: u64, status: u32) -> Vec<u8> {
 }
 
 /// `GET_DISPLAYS`' answer: each display the guest sees (`Shared::displays_seen`: display 0
-/// alone where it did not take [`RGFX_FEATURE_MULTI_DISPLAY`]), in order of id, connected, with
+/// alone where it did not take [`RGFX_FEATURE_MULTI_DISPLAY`], or on a device whose displays
+/// have a connected state [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), in order of id, connected or
+/// not (`Shared::is_connected`; a display unplugged keeps the modes it offers), with
 /// the modes it offers (`Shared::offered_modes`): first its screen's mode, which it prefers, then
 /// its smaller modes, then each again at the screen's other rates; and, where the guest took
 /// [`RGFX_FEATURE_DISPLAY_SCALE`], its screen's scale between the display's record and its modes.
@@ -428,7 +430,7 @@ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
         }
         let entry = RgfxDisplayEntry {
             id,
-            connected: 1,
+            connected: u32::from(shared.is_connected(id)),
             preferred_mode: 0,
             mode_count,
         };
@@ -636,7 +638,7 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
                     command.transaction_id,
                     command.display
                 );
-                let answer = shared.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE);
+                let answer = shared.present_answer(command.display, seqno, epoch);
                 shared.host.present_keep(command.display, answer);
                 return None;
             }
@@ -717,7 +719,7 @@ fn present_surface(
         command.display,
         command.iosurface_id,
         generation,
-        shared.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE),
+        shared.present_answer(command.display, seqno, epoch),
     );
 }
 

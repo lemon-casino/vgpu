@@ -2943,7 +2943,7 @@ fn the_host_is_told_no_cursor_while_the_display_s_panel_is_off() {
 #[test]
 fn the_window_draws_the_cursor_the_guest_moves_on_its_own() {
     let (device, _platform) = windowed();
-    let window = device.windows.first().expect("a window").window();
+    let window = device.window_of(0).expect("a window");
     device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
     let mut guest = Guest::new(&device);
     // The guest's mode, 64 x 32, from its scanout.
@@ -3173,12 +3173,7 @@ fn draws_the_scanout(
 
 /// The frames `device`'s window was asked to draw so far.
 fn frames_asked(device: &GraphicsDevice<FakePlatform>) -> u64 {
-    device
-        .windows
-        .first()
-        .expect("a window")
-        .window()
-        .frames_asked()
+    device.window_of(0).expect("a window").frames_asked()
 }
 
 /// Waits ([`eventually`]) for `device`'s window to be asked for `count` frames past `from`.
@@ -16257,4 +16252,59 @@ fn failed_dynamic_libraries_and_refused_vt_messages_are_each_counted_and_logged_
     let said = |what: &str| (lines.iter()).filter(|line| line.contains(what)).count();
     assert_eq!(said("a dynamic library create"), 2, "{lines:?}");
     assert_eq!(said("a VT_MESSAGE of"), 2, "{lines:?}");
+}
+
+/// A snapshot's save leaves the device's quiesce as it found it, whatever it answers: a host that
+/// did not quiesce the device finds it running again, and one that did (QEMU's migration notifier,
+/// which ends it at the migration's end) finds it still quiesced.
+#[test]
+fn a_snapshot_save_leaves_the_device_s_quiesce_as_it_found_it() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let device = headless(&raised);
+    let _ = device.snapshot_save();
+    assert!(!device.device.is_quiesced());
+    device.quiesce().unwrap();
+    let _ = device.snapshot_save();
+    assert!(device.device.is_quiesced());
+    device.unquiesce();
+    assert!(!device.device.is_quiesced());
+}
+
+/// With `LiveLog` active, a snapshot's save succeeds while the guest holds a GPU object and
+/// records it in the snapshot, leaving the device's quiesce as it found it.
+#[test]
+fn a_snapshot_save_records_live_guest_objects() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let empty = device.snapshot_save();
+    let mut guest = Guest::new(&device);
+    guest.send(&device, event_create(obj(1, 10)));
+    assert!(eventually(|| device.decoder_object_count() == 1));
+    let held = device.snapshot_save().expect("snapshot_save with live object");
+    assert!(empty.is_ok_and(|bytes| !bytes.is_empty()));
+    assert!(!held.is_empty());
+    assert!(!device.device.is_quiesced());
+    let decoded = snapshot::VgpuSnapshot::decode(&held).expect("valid RVGSNAP1");
+    assert_eq!(decoded.live_records.len(), 1);
+    assert_eq!(decoded.live_records[0].obj_id, obj(1, 10));
+}
+
+/// With `LiveLog` active, a snapshot's check passes while the guest holds a GPU object and
+/// stops nothing.
+#[test]
+fn a_snapshot_check_passes_while_the_guest_holds_an_object_and_stops_nothing() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let empty = device.snapshot_check();
+    let empty_quiesced = device.device.is_quiesced();
+    let mut guest = Guest::new(&device);
+    guest.send(&device, event_create(obj(1, 10)));
+    assert!(eventually(|| device.decoder_object_count() == 1));
+    let held = device.snapshot_check();
+    assert_eq!(empty, Ok(()));
+    assert!(!empty_quiesced);
+    assert_eq!(held, Ok(()));
+    assert!(!device.device.is_quiesced());
 }

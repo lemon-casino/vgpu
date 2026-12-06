@@ -148,6 +148,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | the `displays` property, 1 to 4 (1 by default, others refused at realize): display i is head i, with a console, a window under `-display none` and a cursor of its own; console i reads display i (`rvg_graphics_device_read_display_at`), so QMP's `screendump` of head i saves it ("The reims-graphics device", below) | `010bf827` |
 | a window's pointer at its display's last column or row goes to the guest's tablet as the tablet's maximum, on every display and both axes (`reims_pointer_axis`, `hw/display/reims-pointer.h`): QEMU scales [0, size] over the tablet's range, so the pixel itself, size - 1, put a macOS guest's cursor at 2014.92 of 2016 pixels, never in the last column, and the maximum puts it at 2015.98, on that display with another beside it ("The reims-graphics device", below); `tests/unit/test-reims-pointer.c` checks the values. A contributor's PR 24 (the first two commits) also gave a hidden Dock relative pulses through a second, motion-only `usb-mouse` (`dock-pressure`) and the maximum to one display's x alone (`tablet-right-edge-head`), both opt-in; the last two commits remove both, as the tablet alone showed every Dock the pulses did | `ba62be0d`, `72759d28`, `3ea8ab3b`, `2f7c68a7` |
 | the device's `x-write-counts` property: a set to true over QMP (`qom-set`, on `/machine/peripheral/gfx` as reims-ctl names the device) has the library write its degradation counts into QEMU's log then (`rvg_write_counts`), where they changed since it last wrote them; `reims-ctl report` sets it on a running VM before it zips the VM's logs | `b057a987` |
+| the device's `x-stop-request` property: a set to true over QMP asks the guest to shut down through the device (`rvg_graphics_device_request_stop`, docs/graphics-kext/design.md, "The stop request"), and fails where the guest's driver did not take the wire's `STOP_REQUEST`; `reims-ctl stop` sets it beside the power button, a third of its timeout in | `996b026a` |
 | file-backed guest RAM (the memfd of `reims-ctl`'s VMs) mapped 2 MiB-aligned on Linux, as anonymous RAM is | `5e83e90dc2` |
 | shared file-backed guest RAM of base pages (the memfd of `reims-ctl`'s VMs) collapsed into huge pages (`MADV_COLLAPSE`) once its prealloc has run, with a line saying how much of it the collapse put on them; the device's realize fails on a Linux host below 7.2, naming its release ("Linux hosts: guest RAM's pages and the kernel's release", below) | `695ad62c`, `458f4b7b` |
 | `isa-applesmc` answers GET_KEY_BY_INDEX, listing its keys by name and 0xb8 past the last, so the key walk macOS 15.4 and later make at boot ends ("x86-64 macOS guests: the SMC", below) | `83de566436` |
@@ -613,6 +614,29 @@ is its transport:
   stays to the exit and drops their events once the console is closed;
   until `baa655fe` the teardown deleted it, and such a callback ended QEMU
   with SIGSEGV at its quit (read from the code; no run reached it).
+- **Migration, and its known limit:** the device blocks no migration. It
+  saves and loads its state through `rvg_graphics_device_snapshot_save` and
+  `rvg_graphics_device_snapshot_load`, and quiesces the device from a
+  migration's setup to its end or failure; a quiesce whose device work under
+  way has not ended after 5 s fails the migration there. Suspend to a file is
+  refused at this build. The library refuses the save while the guest holds
+  any GPU object or registered IOSurface pages, because it records none of
+  them: a load would have to give the guest's objects their old GPU
+  addresses, and metal2vulkan's runtime gives no block back at its old
+  address. It
+  refuses the save the same way on a device with a connected state while a
+  display after display 0 is plugged in, or once one was plugged in while
+  the guest held BAR 5, since a snapshot carries neither which displays are
+  plugged in nor BAR 5's scanout rooms
+  ([graphics-kext/design.md](graphics-kext/design.md), "Snapshots"). The
+  device's migration notifier asks the library for these refusals at the
+  migration's setup (`rvg_graphics_device_snapshot_check`), before it
+  quiesces the device and before QEMU writes any of the guest's RAM, so the
+  migration fails there with the library's `snapshot refused` error line and
+  the guest runs on; the save asks every refusal again. On Linux KVM,
+  reims-ctl's VMs never reach these refusals: their `-cpu` has an invariant
+  TSC (`+invtsc`) and no fixed `tsc-frequency`, so KVM refuses the migration
+  first.
 - **The machine:** macOS places every 64-bit prefetchable BAR below 4 GiB,
   where a 1 GiB BAR needs the window to start at or below 0x4000_0000. So a
   q35 machine with the device keeps at most 1 GiB of the guest's RAM below
