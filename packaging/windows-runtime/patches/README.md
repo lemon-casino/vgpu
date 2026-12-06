@@ -4,8 +4,8 @@
 
 | 组件 | 源码 | 维护范围 |
 | :--- | :--- | :--- |
-| Reims vGPU | [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master) | 基于 `steelbrain/reims-vgpu@52b2a7afd`（含 PR `#218`~`#235`、NVIDIA Windows NVDEC/NVENC、HiDPI、NVMe 默认与 `--prev-lang`），集成 PR `#236` 休眠适配、窗口定制、`--disk-cache` / Windows 原始磁盘 `in-place` / `win32-native-aio` 与内置 `vendor/qemu/` |
-| QEMU | 内置于 [`lemon-casino/reims-vgpu`](https://github.com/lemon-casino/reims-vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | 基于 `steelbrain/qemu-reims-vgpu@04fffe6631`（PR `#26`/`#28`/`#29`/`#31`~`#34` + `win32-clipboard`）+ PR `#30` 休眠状态机 + Win32 64 位偏移/AppleSMC VMState/Win10 SIPI/动态 `fd_set` 修复 + Windows 原始磁盘（`\\?\Volume{...}`）与 `host_device` 原生 IOCP AIO 支持 |
+| Reims vGPU | [`lemon-casino/vgpu`](https://github.com/lemon-casino/vgpu/tree/master) | 基于 `steelbrain/reims-vgpu@52b2a7afd`（含 PR `#218`~`#235`、NVIDIA Windows NVDEC/NVENC、HiDPI、NVMe 默认与 `--prev-lang`），集成 PR `#236` 休眠适配、窗口定制、`--disk-cache` / Windows 原始磁盘 `in-place` / `win32-native-aio` 与内置 `vendor/qemu/` |
+| QEMU | 内置于 [`lemon-casino/vgpu`](https://github.com/lemon-casino/vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | 基于 `steelbrain/qemu-reims-vgpu@04fffe6631`（PR `#26`/`#28`/`#29`/`#31`~`#34` + `win32-clipboard`）+ PR `#30` 休眠状态机 + Win32 64 位偏移/AppleSMC VMState/Win10 SIPI/动态 `fd_set` 修复 + Windows 原始磁盘（`\\?\Volume{...}`）与 `host_device` 原生 IOCP AIO 支持 |
 | metal2vulkan | [`lemon-casino/metal2vulkan`](https://github.com/lemon-casino/metal2vulkan/tree/master) | 基于 `steelbrain/metal2vulkan@5649cd31c`（保留 PR `#32`/`#33` 休眠捕获重放 API）+ Places 纹理池隔离 + PR `#24` multi-draw-indirect |
 | reims-util | [`steelbrain/reims-util`](https://github.com/steelbrain/reims-util/tree/master) | OpenCore 与 macOS 安装介质，固定至 `92ec95fa5c`（支持 `--prev-lang` 语言保留） |
 
@@ -40,5 +40,5 @@ Alpha 编号与挂起兼容判定见 [Alpha 运行时编号与挂起兼容性规
 每日构建会跳过已合入的等价补丁，并在日志中报告。确认后按以下步骤清理。
 
 1. 删除 `patches/` 下对应的 `.patch` 文件，并同步更新 [`series.txt`](series.txt) 与本文件。
-2. 等待下一次定时构建，或在 Reims vGPU fork 手动触发 [Preview 工作流](https://github.com/lemon-casino/reims-vgpu/actions/workflows/runtime-preview.yml)。
+2. 等待下一次定时构建，或在 Reims vGPU fork 手动触发 [Preview 工作流](https://github.com/lemon-casino/vgpu/actions/workflows/runtime-preview.yml)。
 3. 在真实宿主运行 [`smoke-runtime.ps1`](../scripts/smoke-runtime.ps1) 完成冒烟并人工确认后，将对应 Release 升级为 `stable`。

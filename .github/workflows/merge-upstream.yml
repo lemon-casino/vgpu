@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.repository == 'lemon-casino/reims-vgpu'
+    if: github.repository == 'lemon-casino/vgpu'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
