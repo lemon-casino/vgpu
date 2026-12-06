@@ -4,9 +4,9 @@
 
 | 组件 | 源码 | 维护范围 |
 | :--- | :--- | :--- |
-| Reims vGPU | [`lemon-casino/vgpu`](https://github.com/lemon-casino/vgpu/tree/master) | 基于 `steelbrain/reims-vgpu@52b2a7afd`（含 PR `#218`~`#235`、NVIDIA Windows NVDEC/NVENC、HiDPI、NVMe 默认与 `--prev-lang`），集成 PR `#236` 休眠适配、窗口定制、`--disk-cache` / Windows 原始磁盘 `in-place` / `win32-native-aio` 与内置 `vendor/qemu/` |
-| QEMU | 内置于 [`lemon-casino/vgpu`](https://github.com/lemon-casino/vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | 基于 `steelbrain/qemu-reims-vgpu@04fffe6631`（PR `#26`/`#28`/`#29`/`#31`~`#34` + `win32-clipboard`）+ PR `#30` 休眠状态机 + Win32 64 位偏移/AppleSMC VMState/Win10 SIPI/动态 `fd_set` 修复 + Windows 原始磁盘（`\\?\Volume{...}`）与 `host_device` 原生 IOCP AIO 支持 |
-| metal2vulkan | [`lemon-casino/metal2vulkan`](https://github.com/lemon-casino/metal2vulkan/tree/master) | 基于 `steelbrain/metal2vulkan@5649cd31c`（保留 PR `#32`/`#33` 休眠捕获重放 API）+ Places 纹理池隔离 + PR `#24` multi-draw-indirect |
+| Reims vGPU | [`lemon-casino/vgpu`](https://github.com/lemon-casino/vgpu/tree/master) | 基于 `steelbrain/reims-vgpu@720e9500b`（含 `STOP_REQUEST` 优雅关机、BAR 5 运行时多屏热插拔与新版预编译 kext/ROM、`rvg_graphics_device_snapshot_check` 与 5s 静默超时、Windows QMP 套接字与非稀疏复制修复、PR `#237` HEVC-alpha、surface cache >64 脏页防死锁与单调时钟修复），保留 `vm-suspend`（`LiveLog` + 地址捕获重放）、可配置释放热键 `window-release-shortcut`、窗口定制、`--disk-cache` / Windows 原始磁盘 `in-place` / `win32-native-aio` 与内置 `vendor/qemu/` |
+| QEMU | 内置于 [`lemon-casino/vgpu`](https://github.com/lemon-casino/vgpu/tree/master/vendor/qemu)（`vendor/qemu/`） | 基于 `steelbrain/qemu-reims-vgpu@cb715e98d7`（含 `x-stop-request`、BAR 5 多屏热插拔、`rvg_graphics_device_snapshot_check`、PR `#26`~`#34` + `win32-clipboard`）+ Win32 64 位偏移/AppleSMC VMState/Win10 SIPI/动态 `fd_set` 修复 + Windows 原始磁盘（`\\?\Volume{...}`）与 `host_device` 原生 IOCP AIO 支持 |
+| metal2vulkan | [`lemon-casino/metal2vulkan`](https://github.com/lemon-casino/metal2vulkan/tree/master) | 基于 `steelbrain/metal2vulkan@987069f5f0`（固定至 `df928352e4`，保留休眠块捕获重放 API + Places 纹理池隔离 + PR `#24` multi-draw-indirect） |
 | reims-util | [`steelbrain/reims-util`](https://github.com/steelbrain/reims-util/tree/master) | OpenCore 与 macOS 安装介质，固定至 `92ec95fa5c`（支持 `--prev-lang` 语言保留） |
 
 Reims vGPU 将 QEMU 源码直接合入 `vendor/qemu/` 目录（无外部子模块），用 `Cargo.toml` 和 `Cargo.lock` 固定 metal2vulkan，用 `crates/reims-ctl/src/reims_util.rs` 固定 reims-util。CI 根据这些源码与固定值构建，并在运行时清单和对应源码包中记录各组件的仓库及实际提交。
