@@ -1,0 +1,306 @@
+name: Phase 0 PoC - Build qemu-virtio (Artifact Only)
+
+on:
+  push:
+    branches: [exp/qemu-virtio-poc]
+  workflow_dispatch:
+    inputs:
+      virglrenderer_rev:
+        description: "cmspam/winq-emu-virglrenderer commit SHA"
+        required: false
+        default: "e80354b8f5a0dedc62374b905a181874682659cc"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: poc-qemu-virtio-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-poc:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out PoC branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup MSYS2 UCRT64
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git diffutils make zstd tar
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-pixman
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libepoxy
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-yaml
+            mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libslirp
+            mingw-w64-ucrt-x86_64-spice-protocol
+            mingw-w64-ucrt-x86_64-gnutls
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-usbredir
+
+      - name: Build winq-emu-virglrenderer (Windows Venus + D3D11 DXVA)
+        shell: msys2 {0}
+        env:
+          VIRGL_REV: ${{ inputs.virglrenderer_rev || 'e80354b8f5a0dedc62374b905a181874682659cc' }}
+        run: |
+          set -euo pipefail
+          work="$(cygpath -u "$RUNNER_TEMP")/winq-virglrenderer"
+          rm -rf "$work"
+          git init -q "$work"
+          git -C "$work" remote add origin https://github.com/cmspam/winq-emu-virglrenderer.git
+          git -C "$work" fetch -q --depth 1 origin "$VIRGL_REV"
+          git -C "$work" checkout -q --detach "$VIRGL_REV"
+          cd "$work"
+          meson setup builddir --prefix=/ucrt64 --buildtype=release \
+            -Dvenus=true -Dvideo=true -Dtests=false
+          ninja -C builddir
+          ninja -C builddir install
+          echo "=== Installed virglrenderer ==="
+          pkg-config --modversion virglrenderer
+          objdump -p /ucrt64/bin/libvirglrenderer-1.dll | grep "DLL Name"
+
+      - name: Build vendor/qemu (WHPX + VirtIO-GPU Venus/VirGL + SDL2 GL)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="$(cygpath -u "$GITHUB_WORKSPACE")"
+          build="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-build"
+          stage="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-stage"
+          rm -rf "$build" "$stage"
+          mkdir -p "$build" "$stage"
+          cd "$build"
+          "$repo/vendor/qemu/configure" \
+            --target-list=x86_64-softmmu \
+            --prefix=/qemu-virtio \
+            --bindir=bin \
+            --disable-reims-vgpu \
+            --enable-whpx \
+            --enable-opengl \
+            --enable-virglrenderer \
+            --enable-sdl \
+            --disable-gtk \
+            --enable-slirp \
+            --enable-spice-protocol \
+            --enable-libusb \
+            --enable-usb-redir \
+            --enable-gnutls \
+            --disable-guest-agent \
+            --disable-docs \
+            --disable-tests \
+            --disable-plugins \
+            --disable-werror
+          ninja
+          DESTDIR="$(cygpath -w "$stage")" ninja install >/dev/null
+
+      - name: Stage portable qemu-virtio PoC bundle and gather UCRT64 DLLs
+        shell: msys2 {0}
+        env:
+          VIRGL_REV: ${{ inputs.virglrenderer_rev || 'e80354b8f5a0dedc62374b905a181874682659cc' }}
+        run: |
+          set -euo pipefail
+          short="$(git rev-parse --short=7 HEAD)"
+          echo "SHORT_SHA=$short" >> "$GITHUB_ENV"
+
+          stage="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-stage"
+          staged_exe="$(find "$stage" -path "*/bin/qemu-system-x86_64.exe" -print -quit)"
+          [[ -n "$staged_exe" ]] || { echo "qemu-system-x86_64.exe not found under $stage"; exit 1; }
+          staged_root="${staged_exe%/bin/*}"
+          echo "Resolved QEMU staged root: $staged_root"
+
+          bundle_root="$(cygpath -u "$RUNNER_TEMP")/bundle"
+          bundle_name="qemu-virtio-poc-$short"
+          bundle="$bundle_root/$bundle_name"
+          rm -rf "$bundle_root"
+          mkdir -p "$bundle/qemu/bin" "$bundle/qemu/share"
+
+          cp "$staged_root/bin/qemu-system-x86_64.exe" "$bundle/qemu/bin/"
+          cp "$staged_root/bin/qemu-img.exe" "$bundle/qemu/bin/"
+          cp /ucrt64/bin/libvirglrenderer-1.dll "$bundle/qemu/bin/"
+
+          # Copy x64 firmware, BIOS, ROMs, and keymaps; drop unused non-x86 EDK2 images.
+          if [[ -d "$staged_root/share" ]]; then
+            cp -r "$staged_root/share/." "$bundle/qemu/share/"
+          fi
+          rm -f "$bundle"/qemu/share/edk2-aarch64-*.fd \
+                "$bundle"/qemu/share/edk2-riscv64-*.fd \
+                "$bundle"/qemu/share/edk2-loongarch64-*.fd \
+                "$bundle"/qemu/share/firmware/*-edk2-aarch64.json \
+                "$bundle"/qemu/share/firmware/*-edk2-riscv64.json \
+                "$bundle"/qemu/share/firmware/*-edk2-loongarch64.json
+
+          # Walk PE import tables recursively and bundle every UCRT64 DLL.
+          python3 - "$bundle/qemu/bin" <<'PY'
+          import os, re, shutil, subprocess, sys
+          bin_dir = sys.argv[1]
+          ucrt_bin = "/ucrt64/bin"
+          ucrt_map = {f.lower(): os.path.join(ucrt_bin, f) for f in os.listdir(ucrt_bin) if f.lower().endswith(".dll")}
+          queue = [os.path.join(bin_dir, f) for f in os.listdir(bin_dir) if f.lower().endswith((".exe", ".dll"))]
+          seen = set()
+          copied = []
+          while queue:
+              cur = queue.pop(0)
+              key = os.path.basename(cur).lower()
+              if key in seen:
+                  continue
+              seen.add(key)
+              out = subprocess.check_output(["objdump", "-p", cur], text=True, errors="ignore")
+              for m in re.finditer(r"^\s*DLL Name:\s*(\S+)", out, re.MULTILINE):
+                  dep = m.group(1).lower()
+                  if dep in ucrt_map:
+                      dst = os.path.join(bin_dir, os.path.basename(ucrt_map[dep]))
+                      if not os.path.exists(dst):
+                          shutil.copy2(ucrt_map[dep], dst)
+                          copied.append(os.path.basename(dst))
+                      if dep not in seen:
+                          queue.append(dst)
+          print(f"Bundled {len(copied)} UCRT64 DLLs:")
+          for name in sorted(copied):
+              print(f"  + {name}")
+          PY
+
+          # Strip debug symbols to shrink PoC download size.
+          strip --strip-debug "$bundle/qemu/bin/qemu-system-x86_64.exe" "$bundle/qemu/bin/qemu-img.exe"
+
+          # Write minimal Phase 0 manifest.json.
+          python3 - "$bundle" "$short" "$GITHUB_SHA" "$VIRGL_REV" <<'PY'
+          import hashlib, json, os, sys
+          bundle, short, sha, virgl_rev = sys.argv[1:5]
+          def sha256(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+          manifest = {
+              "schema_version": 2,
+              "kind": "qemu-virtio",
+              "runtime_api": "1.0.0",
+              "channel": "poc",
+              "commit": short,
+              "full_commit": sha,
+              "virglrenderer_commit": virgl_rev,
+              "capabilities": [
+                  "virtio-gpu-virgl",
+                  "virtio-gpu-venus",
+                  "virtio-gpu-blob-hostmem",
+                  "ovmf-x64",
+                  "win32-native-aio",
+                  "win32-clipboard",
+                  "win10-startup-ipis",
+              ],
+              "files": {
+                  "qemu/bin/qemu-system-x86_64.exe": sha256(os.path.join(bundle, "qemu/bin/qemu-system-x86_64.exe")),
+                  "qemu/bin/qemu-img.exe": sha256(os.path.join(bundle, "qemu/bin/qemu-img.exe")),
+                  "qemu/bin/libvirglrenderer-1.dll": sha256(os.path.join(bundle, "qemu/bin/libvirglrenderer-1.dll")),
+              },
+          }
+          with open(os.path.join(bundle, "manifest.json"), "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+
+          echo "=== Staged share/edk2 files ==="
+          ls -lh "$bundle"/qemu/share/edk2-*
+          test -f "$bundle/qemu/share/edk2-x86_64-code.fd"
+          test -f "$bundle/qemu/share/bios-256k.bin"
+
+      - name: Clean-PATH self-contained smoke gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = Join-Path $env:RUNNER_TEMP "bundle\qemu-virtio-poc-$($env:SHORT_SHA)"
+          $qemu   = Join-Path $bundle 'qemu\bin\qemu-system-x86_64.exe'
+          $qimg   = Join-Path $bundle 'qemu\bin\qemu-img.exe'
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+
+          Write-Host '=== qemu-system-x86_64 --version ==='
+          & $qemu --version
+          if ($LASTEXITCODE) { throw "qemu --version failed ($LASTEXITCODE)" }
+
+          Write-Host '=== Verify VirtIO-GPU GL / Tablet / Sound devices ==='
+          $devs = (& $qemu -device help) -join "`n"
+          if ($LASTEXITCODE) { throw "qemu -device help failed ($LASTEXITCODE)" }
+          foreach ($d in @('virtio-vga-gl', 'virtio-gpu-gl-pci', 'virtio-tablet-pci', 'virtio-sound-pci')) {
+            if ($devs -notmatch [regex]::Escape($d)) { throw "Missing device: $d" }
+            Write-Host "  OK device: $d"
+          }
+
+          Write-Host '=== Verify qemu-vdagent chardev ==='
+          $chdevs = (& $qemu -chardev help) -join "`n"
+          if ($LASTEXITCODE) { throw "qemu -chardev help failed ($LASTEXITCODE)" }
+          if ($chdevs -notmatch 'qemu-vdagent') { throw 'Missing chardev: qemu-vdagent' }
+          Write-Host '  OK chardev: qemu-vdagent'
+
+          Write-Host '=== Verify virtio-vga-gl properties (venus/blob/hostmem) ==='
+          $props = (& $qemu -device virtio-vga-gl,help) -join "`n"
+          if ($LASTEXITCODE) { throw "virtio-vga-gl,help failed ($LASTEXITCODE)" }
+          Write-Host $props
+          foreach ($p in @('venus=', 'blob=', 'hostmem=')) {
+            if ($props -notmatch [regex]::Escape($p)) { throw "Missing virtio-vga-gl property: $p" }
+          }
+
+          Write-Host '=== Verify SDL display support ==='
+          $disp = (& $qemu -display help) -join "`n"
+          if ($LASTEXITCODE) { throw "qemu -display help failed ($LASTEXITCODE)" }
+          Write-Host $disp
+          if ($disp -notmatch '(?m)^sdl$') { throw 'Missing SDL display backend' }
+
+          Write-Host '=== Verify qemu-img create/info ==='
+          $probeDisk = Join-Path $env:RUNNER_TEMP 'probe.qcow2'
+          & $qimg create -f qcow2 $probeDisk 64M
+          if ($LASTEXITCODE) { throw "qemu-img create failed ($LASTEXITCODE)" }
+          & $qimg info $probeDisk
+          if ($LASTEXITCODE) { throw "qemu-img info failed ($LASTEXITCODE)" }
+          Remove-Item -LiteralPath $probeDisk -Force
+
+      - name: Pack PoC archive and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'poc-out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $bundleRoot = Join-Path $env:RUNNER_TEMP 'bundle'
+          $bundleName = "qemu-virtio-poc-$($env:SHORT_SHA)"
+          $tarPath    = Join-Path $env:RUNNER_TEMP "$bundleName.tar"
+          $archive    = Join-Path $outDir "qemu-virtio-poc-win-x64-$($env:SHORT_SHA).tar.zst"
+          $zstd       = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe'
+
+          & tar.exe -cf $tarPath -C $bundleRoot $bundleName
+          if ($LASTEXITCODE) { throw "tar failed ($LASTEXITCODE)" }
+          & $zstd -T0 -12 -q -f $tarPath -o $archive
+          if ($LASTEXITCODE) { throw "zstd failed ($LASTEXITCODE)" }
+          Remove-Item -LiteralPath $tarPath -Force
+
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
+          $line = "$hash  $(Split-Path -Leaf $archive)`n"
+          [IO.File]::WriteAllText((Join-Path $outDir 'SHA256SUMS.txt'), $line, [Text.UTF8Encoding]::new($false))
+          Write-Host "Packed: $archive ($([math]::Round((Get-Item $archive).Length/1MB, 1)) MB)"
+          Write-Host $line
+
+      - name: Upload PoC Artifact (never published as Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-virtio-poc-win-x64-${{ env.SHORT_SHA }}
+          path: |
+            ${{ runner.temp }}/poc-out/qemu-virtio-poc-*.tar.zst
+            ${{ runner.temp }}/poc-out/SHA256SUMS.txt
+          retention-days: 7

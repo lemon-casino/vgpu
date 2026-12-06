@@ -1584,6 +1584,9 @@
 #
 # @gl: Enable OpenGL support (default: off).
 #
+# @refresh-rate: EDID refresh rate in millihertz, e.g. 120000 for
+#     120Hz (default: 120000).  (since: 11.0)
+#
 # Since: 2.12
 ##
 { 'union'   : 'DisplayOptions',
@@ -1591,7 +1594,8 @@
                 '*full-screen'   : 'bool',
                 '*window-close'  : 'bool',
                 '*show-cursor'   : 'bool',
-                '*gl'            : 'DisplayGLMode' },
+                '*gl'            : 'DisplayGLMode',
+                '*refresh-rate'  : 'uint32' },
   'discriminator' : 'type',
   'data'    : {
       'gtk': { 'type': 'DisplayGTK', 'if': 'CONFIG_GTK' },

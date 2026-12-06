@@ -24,6 +24,18 @@
 
 #include <virglrenderer.h>
 
+#ifdef _WIN32
+/*
+ * Windows-host video-accel support: virglrenderer's VA-API (virgl_video)
+ * interface is initialised with a DRM fd on Linux, but on Windows the D3D11
+ * Video Decoder backend ignores the fd and enumerates adapters directly.
+ */
+static int virgl_get_drm_fd_stub(void *opaque)
+{
+    return -1;
+}
+#endif
+
 /*
  * VIRGL_CHECK_VERSION available since libvirglrenderer 1.0.1 and was fixed
  * in 1.1.0. Undefine bugged version of the macro and provide our own.
@@ -1385,6 +1397,9 @@ static struct virgl_renderer_callbacks virtio_gpu_3d_cbs = {
     .make_current        = virgl_make_context_current,
 #if VIRGL_VERSION_MAJOR >= 1
     .write_context_fence = virgl_write_context_fence,
+#ifdef _WIN32
+    .get_drm_fd          = virgl_get_drm_fd_stub,
+#endif
 #endif
 };
 
@@ -1421,7 +1436,7 @@ static void virtio_gpu_fence_poll(void *opaque)
     virgl_renderer_poll();
     virtio_gpu_process_cmdq(g);
     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
+        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
     }
 }
 
@@ -1473,6 +1488,11 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
     int ret;
     uint32_t flags = 0;
     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+
+#ifdef VIRGL_RENDERER_USE_VIDEO
+    /* Enable virglrenderer's video backend (D3D11 DXVA on Windows, env-gated). */
+    flags |= VIRGL_RENDERER_USE_VIDEO;
+#endif
 
 #if VIRGL_RENDERER_CALLBACKS_VERSION >= 4
     if (qemu_egl_display) {
