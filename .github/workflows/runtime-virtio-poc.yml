@@ -227,6 +227,7 @@ jobs:
 
       - name: Clean-PATH self-contained smoke gate
         shell: pwsh
+        timeout-minutes: 5
         run: |
           $ErrorActionPreference = 'Stop'
           $bundle = Join-Path $env:RUNNER_TEMP "bundle\qemu-virtio-poc-$($env:SHORT_SHA)"
@@ -234,44 +235,59 @@ jobs:
           $qimg   = Join-Path $bundle 'qemu\bin\qemu-img.exe'
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
 
+          function Invoke-Bounded([string]$Exe, [string[]]$ArgList, [int]$TimeoutMs = 30000) {
+            $psi = [Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $Exe
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
+            $p = [Diagnostics.Process]::Start($psi)
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit($TimeoutMs)) {
+              try { $p.Kill($true) } catch {}
+              throw "Timed out after ${TimeoutMs}ms: $Exe $($ArgList -join ' ')"
+            }
+            $out = $outTask.GetAwaiter().GetResult()
+            $err = $errTask.GetAwaiter().GetResult()
+            if ($p.ExitCode -ne 0) {
+              throw "Command failed ($($p.ExitCode)): $Exe $($ArgList -join ' ')`nSTDOUT:`n$out`nSTDERR:`n$err"
+            }
+            return "$out`n$err"
+          }
+
           Write-Host '=== qemu-system-x86_64 --version ==='
-          & $qemu --version
-          if ($LASTEXITCODE) { throw "qemu --version failed ($LASTEXITCODE)" }
+          Write-Host (Invoke-Bounded $qemu @('--version')).Trim()
 
           Write-Host '=== Verify VirtIO-GPU GL / Tablet / Sound devices ==='
-          $devs = (& $qemu -device help) -join "`n"
-          if ($LASTEXITCODE) { throw "qemu -device help failed ($LASTEXITCODE)" }
+          $devs = Invoke-Bounded $qemu @('-display', 'none', '-device', 'help')
           foreach ($d in @('virtio-vga-gl', 'virtio-gpu-gl-pci', 'virtio-tablet-pci', 'virtio-sound-pci')) {
             if ($devs -notmatch [regex]::Escape($d)) { throw "Missing device: $d" }
             Write-Host "  OK device: $d"
           }
 
           Write-Host '=== Verify qemu-vdagent chardev ==='
-          $chdevs = (& $qemu -chardev help) -join "`n"
-          if ($LASTEXITCODE) { throw "qemu -chardev help failed ($LASTEXITCODE)" }
+          $chdevs = Invoke-Bounded $qemu @('-display', 'none', '-chardev', 'help')
           if ($chdevs -notmatch 'qemu-vdagent') { throw 'Missing chardev: qemu-vdagent' }
           Write-Host '  OK chardev: qemu-vdagent'
 
           Write-Host '=== Verify virtio-vga-gl properties (venus/blob/hostmem) ==='
-          $props = (& $qemu -device virtio-vga-gl,help) -join "`n"
-          if ($LASTEXITCODE) { throw "virtio-vga-gl,help failed ($LASTEXITCODE)" }
-          Write-Host $props
+          $props = Invoke-Bounded $qemu @('-display', 'none', '-device', 'virtio-vga-gl,help')
+          Write-Host $props.Trim()
           foreach ($p in @('venus=', 'blob=', 'hostmem=')) {
             if ($props -notmatch [regex]::Escape($p)) { throw "Missing virtio-vga-gl property: $p" }
           }
 
           Write-Host '=== Verify SDL display support ==='
-          $disp = (& $qemu -display help) -join "`n"
-          if ($LASTEXITCODE) { throw "qemu -display help failed ($LASTEXITCODE)" }
-          Write-Host $disp
+          $disp = Invoke-Bounded $qemu @('-display', 'help')
+          Write-Host $disp.Trim()
           if ($disp -notmatch '(?m)^\s*sdl\s*$') { throw 'Missing SDL display backend' }
 
           Write-Host '=== Verify qemu-img create/info ==='
           $probeDisk = Join-Path $env:RUNNER_TEMP 'probe.qcow2'
-          & $qimg create -f qcow2 $probeDisk 64M
-          if ($LASTEXITCODE) { throw "qemu-img create failed ($LASTEXITCODE)" }
-          & $qimg info $probeDisk
-          if ($LASTEXITCODE) { throw "qemu-img info failed ($LASTEXITCODE)" }
+          [void](Invoke-Bounded $qimg @('create', '-f', 'qcow2', $probeDisk, '64M'))
+          Write-Host (Invoke-Bounded $qimg @('info', $probeDisk)).Trim()
           Remove-Item -LiteralPath $probeDisk -Force
 
       - name: Pack PoC archive and checksums
