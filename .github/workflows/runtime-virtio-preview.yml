@@ -148,9 +148,11 @@ jobs:
             --disable-werror
           ninja
           DESTDIR="$(cygpath -w "$stage")" ninja install >/dev/null
-          while IFS= read -r -d '' f; do
-            git -c safe.directory='*' -c core.symlinks=false -C "$repo" checkout -- "$f"
-          done < <(git -c safe.directory='*' -C "$repo" diff --name-only -z -- vendor/qemu)
+          mapfile -t applied_patches < <(printf '%s\n' "$repo"/packaging/windows-virtio/patches/qemu/*.patch | sort -r)
+          for p in "${applied_patches[@]}"; do
+            [[ -f "$p" ]] || continue
+            git -c safe.directory='*' -C "$repo" apply -R "$p"
+          done
           echo "QEMU_STAGE_DIR=$(cygpath -w "$stage")" >> "$GITHUB_ENV"
 
       - name: Package qemu-virtio alpha runtime, symbols, and compliant source archives
