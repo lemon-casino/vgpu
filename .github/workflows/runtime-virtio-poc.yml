@@ -135,6 +135,11 @@ jobs:
           cp "$staged_root/bin/qemu-system-x86_64.exe" "$bundle/qemu/bin/"
           cp "$staged_root/bin/qemu-img.exe" "$bundle/qemu/bin/"
           cp /ucrt64/bin/libvirglrenderer-1.dll "$bundle/qemu/bin/"
+          # MSYS2 SDL2 is now sdl2-compat, which loads SDL3.dll dynamically via LoadLibrary
+          # in DllMain (invisible to static PE import walking) and blocks on a MessageBox if absent.
+          if [[ -f /ucrt64/bin/SDL3.dll ]]; then
+            cp /ucrt64/bin/SDL3.dll "$bundle/qemu/bin/"
+          fi
 
           # Copy x64 firmware, BIOS, ROMs, and keymaps; drop unused non-x86 EDK2 images.
           bios_file="$(find "$staged_root" -name "bios-256k.bin" -print -quit)"
@@ -230,17 +235,20 @@ jobs:
         timeout-minutes: 5
         run: |
           $ErrorActionPreference = 'Stop'
-          $bundle = Join-Path $env:RUNNER_TEMP "bundle\qemu-virtio-poc-$($env:SHORT_SHA)"
-          $qemu   = Join-Path $bundle 'qemu\bin\qemu-system-x86_64.exe'
-          $qimg   = Join-Path $bundle 'qemu\bin\qemu-img.exe'
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $bundle  = Join-Path $env:RUNNER_TEMP "bundle\qemu-virtio-poc-$($env:SHORT_SHA)"
+          $qemuBin = Join-Path $bundle 'qemu\bin'
+          $qemu    = Join-Path $qemuBin 'qemu-system-x86_64.exe'
+          $qimg    = Join-Path $qemuBin 'qemu-img.exe'
+          $cleanPath = "$qemuBin;$env:SystemRoot\System32;$env:SystemRoot"
 
           function Invoke-Bounded([string]$Exe, [string[]]$ArgList, [int]$TimeoutMs = 30000) {
             $psi = [Diagnostics.ProcessStartInfo]::new()
             $psi.FileName = $Exe
+            $psi.WorkingDirectory = $qemuBin
             $psi.UseShellExecute = $false
             $psi.RedirectStandardOutput = $true
             $psi.RedirectStandardError = $true
+            $psi.Environment['PATH'] = $cleanPath
             foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
             $p = [Diagnostics.Process]::Start($psi)
             $outTask = $p.StandardOutput.ReadToEndAsync()
