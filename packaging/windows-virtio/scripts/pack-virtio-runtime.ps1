@@ -333,14 +333,14 @@ New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
 
 # Export clean unpatched upstream git archives directly (preserves POSIX symlinks without extracting on Windows).
 $qemuSrcTar = Join-Path $TempRoot 'vendor-qemu.tar'
-git -C $RepoDir archive --format=tar --prefix=vendor/qemu/ HEAD:vendor/qemu -o $qemuSrcTar
+git -c safe.directory=* -C $RepoDir archive --format=tar --prefix=vendor/qemu/ HEAD:vendor/qemu -o $qemuSrcTar
 if ($LASTEXITCODE -ne 0) { throw 'git archive vendor/qemu failed' }
 & $zstd -T0 -9 -q -f $qemuSrcTar -o (Join-Path $srcDir 'vendor-qemu.tar.zst')
 if ($LASTEXITCODE -ne 0) { throw 'zstd vendor-qemu failed' }
 Remove-Item -LiteralPath $qemuSrcTar -Force
 
 $virglSrcTar = Join-Path $TempRoot 'winq-emu-virglrenderer.tar'
-git -C $VirglRepo archive --format=tar --prefix=winq-emu-virglrenderer/ HEAD -o $virglSrcTar
+git -c safe.directory=* -C $VirglRepo archive --format=tar --prefix=winq-emu-virglrenderer/ HEAD -o $virglSrcTar
 if ($LASTEXITCODE -ne 0) { throw 'git archive winq-emu-virglrenderer failed' }
 & $zstd -T0 -9 -q -f $virglSrcTar -o (Join-Path $srcDir 'winq-emu-virglrenderer.tar.zst')
 if ($LASTEXITCODE -ne 0) { throw 'zstd winq-emu-virglrenderer failed' }
