@@ -119,10 +119,11 @@ jobs:
           build="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-build"
           stage="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-stage"
           rm -rf "$qemu_work" "$build" "$stage"
-          mkdir -p "$qemu_work/vendor/qemu" "$build" "$stage"
+          mkdir -p "$qemu_work/vendor" "$build" "$stage"
           git init -q "$qemu_work"
-          # Export clean vendor/qemu copy so main repo checkout stays pristine for source archival.
-          git -C "$repo" archive HEAD:vendor/qemu | tar -xf - -C "$qemu_work/vendor/qemu"
+          # Copy clean checked-out vendor/qemu (avoids Windows tar symlink extraction failure)
+          # while keeping main repo checkout pristine for source archival.
+          cp -a "$repo/vendor/qemu" "$qemu_work/vendor/qemu"
           for p in "$repo"/packaging/windows-virtio/patches/qemu/*.patch; do
             [[ -f "$p" ]] || continue
             echo "Applying QEMU patch: $(basename "$p")"

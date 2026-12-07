@@ -331,19 +331,19 @@ if (Test-Path -LiteralPath $srcStageParent) { Remove-Item -Recurse -Force -Liter
 $srcDir = Join-Path $srcStageParent $srcName
 New-Item -ItemType Directory -Force -Path $srcDir | Out-Null
 
-# Export clean unpatched vendor/qemu from git HEAD + winq-emu-virglrenderer from git HEAD + patches/
-$qemuSrcTar = Join-Path $TempRoot 'qemu-src.tar'
+# Export clean unpatched upstream git archives directly (preserves POSIX symlinks without extracting on Windows).
+$qemuSrcTar = Join-Path $TempRoot 'vendor-qemu.tar'
 git -C $RepoDir archive --format=tar --prefix=vendor/qemu/ HEAD:vendor/qemu -o $qemuSrcTar
 if ($LASTEXITCODE -ne 0) { throw 'git archive vendor/qemu failed' }
-& tar.exe -xf $qemuSrcTar -C $srcDir
-if ($LASTEXITCODE -ne 0) { throw 'extract vendor/qemu archive failed' }
+& $zstd -T0 -9 -q -f $qemuSrcTar -o (Join-Path $srcDir 'vendor-qemu.tar.zst')
+if ($LASTEXITCODE -ne 0) { throw 'zstd vendor-qemu failed' }
 Remove-Item -LiteralPath $qemuSrcTar -Force
 
-$virglSrcTar = Join-Path $TempRoot 'virgl-src.tar'
+$virglSrcTar = Join-Path $TempRoot 'winq-emu-virglrenderer.tar'
 git -C $VirglRepo archive --format=tar --prefix=winq-emu-virglrenderer/ HEAD -o $virglSrcTar
 if ($LASTEXITCODE -ne 0) { throw 'git archive winq-emu-virglrenderer failed' }
-& tar.exe -xf $virglSrcTar -C $srcDir
-if ($LASTEXITCODE -ne 0) { throw 'extract virglrenderer archive failed' }
+& $zstd -T0 -9 -q -f $virglSrcTar -o (Join-Path $srcDir 'winq-emu-virglrenderer.tar.zst')
+if ($LASTEXITCODE -ne 0) { throw 'zstd winq-emu-virglrenderer failed' }
 Remove-Item -LiteralPath $virglSrcTar -Force
 
 Copy-Item -LiteralPath (Join-Path $RepoDir 'packaging\windows-virtio') -Destination (Join-Path $srcDir 'packaging\windows-virtio') -Recurse -Force
@@ -355,11 +355,11 @@ Write-Utf8 (Join-Path $srcDir 'REBUILD.md') @"
 - **Toolchain**: MSYS2 UCRT64 (gcc, meson, ninja, pkgconf, SDL2, libepoxy, vulkan-loader, glib2, pixman, libslirp, gnutls, libusb, usbredir, spice-protocol, dtc, zstd)
 
 ## Steps
-1. Apply ``packaging/windows-virtio/patches/virglrenderer/*.patch`` to ``winq-emu-virglrenderer/``, build and install with ``meson setup builddir --prefix=/ucrt64 --buildtype=release -Dvenus=true -Dvideo=true -Dtests=false && ninja -C builddir install``.
-2. Apply ``packaging/windows-virtio/patches/qemu/*.patch`` from the archive root (patch paths begin with ``vendor/qemu/``), configure ``vendor/qemu/configure`` with ``--target-list=x86_64-softmmu --disable-reims-vgpu --enable-whpx --enable-opengl --enable-virglrenderer --enable-sdl --disable-gtk --enable-slirp --enable-spice-protocol --enable-libusb --enable-usb-redir --enable-gnutls --disable-guest-agent --disable-docs --disable-tests --disable-plugins``, and build with ``ninja``.
+1. Extract ``winq-emu-virglrenderer.tar.zst``, apply ``packaging/windows-virtio/patches/virglrenderer/*.patch`` inside ``winq-emu-virglrenderer/``, build and install with ``meson setup builddir --prefix=/ucrt64 --buildtype=release -Dvenus=true -Dvideo=true -Dtests=false && ninja -C builddir install``.
+2. Extract ``vendor-qemu.tar.zst`` (extracts into ``vendor/qemu/``), apply ``packaging/windows-virtio/patches/qemu/*.patch`` from the parent directory (patch paths begin with ``vendor/qemu/``), configure ``vendor/qemu/configure`` with ``--target-list=x86_64-softmmu --disable-reims-vgpu --enable-whpx --enable-opengl --enable-virglrenderer --enable-sdl --disable-gtk --enable-slirp --enable-spice-protocol --enable-libusb --enable-usb-redir --enable-gnutls --disable-guest-agent --disable-docs --disable-tests --disable-plugins``, and build with ``ninja``.
 "@
 $srcArchive = Join-Path $OutDir "$srcName.tar.zst"
-Pack-TarZst $srcStageParent $srcName $srcArchive 9
+Pack-TarZst $srcStageParent $srcName $srcArchive 3
 Remove-Item -Recurse -Force -LiteralPath $srcStageParent
 
 # ── 8. Pack MSYS2 copyleft sources with gpgv signature verification ──
