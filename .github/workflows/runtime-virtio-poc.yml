@@ -69,6 +69,15 @@ jobs:
           git -C "$work" remote add origin https://github.com/cmspam/winq-emu-virglrenderer.git
           git -C "$work" fetch -q --depth 1 origin "$VIRGL_REV"
           git -C "$work" checkout -q --detach "$VIRGL_REV"
+          repo="$(cygpath -u "$GITHUB_WORKSPACE")"
+          patch_dir="$repo/packaging/windows-virtio-poc/patches"
+          if [[ -d "$patch_dir" ]]; then
+            for p in "$patch_dir"/*.patch; do
+              [[ -f "$p" ]] || continue
+              echo "Applying virglrenderer patch: $(basename "$p")"
+              git -C "$work" apply --verbose "$p"
+            done
+          fi
           cd "$work"
           meson setup builddir --prefix=/ucrt64 --buildtype=release \
             -Dvenus=true -Dvideo=true -Dtests=false
@@ -188,9 +197,10 @@ jobs:
           strip --strip-debug "$bundle/qemu/bin/qemu-system-x86_64.exe" "$bundle/qemu/bin/qemu-img.exe"
 
           # Write minimal Phase 0 manifest.json.
-          python3 - "$(cygpath -m "$bundle")" "$short" "$GITHUB_SHA" "$VIRGL_REV" <<'PY'
+          python3 - "$(cygpath -m "$bundle")" "$short" "$GITHUB_SHA" "$VIRGL_REV" "$(cygpath -m "$GITHUB_WORKSPACE/packaging/windows-virtio-poc/patches")" <<'PY'
           import hashlib, json, os, sys
-          bundle, short, sha, virgl_rev = sys.argv[1:5]
+          bundle, short, sha, virgl_rev, patch_dir = sys.argv[1:6]
+          patches = sorted(f for f in os.listdir(patch_dir) if f.endswith(".patch")) if os.path.isdir(patch_dir) else []
           def sha256(p):
               h = hashlib.sha256()
               with open(p, "rb") as f:
@@ -205,6 +215,7 @@ jobs:
               "commit": short,
               "full_commit": sha,
               "virglrenderer_commit": virgl_rev,
+              "virglrenderer_patches": patches,
               "capabilities": [
                   "virtio-gpu-virgl",
                   "virtio-gpu-venus",
