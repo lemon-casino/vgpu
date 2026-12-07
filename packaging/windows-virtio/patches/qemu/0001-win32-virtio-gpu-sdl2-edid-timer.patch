@@ -1,0 +1,378 @@
+diff --git a/vendor/qemu/hw/display/edid-generate.c b/vendor/qemu/hw/display/edid-generate.c
+index 2cb819675e..7d9061c1f3 100644
+--- a/vendor/qemu/hw/display/edid-generate.c
++++ b/vendor/qemu/hw/display/edid-generate.c
+@@ -8,6 +8,9 @@
+ #include "qemu/bswap.h"
+ #include "hw/display/edid.h"
+ 
++/* Set by display init from -display refresh-rate= option (weak for qemu-edid). */
++uint32_t __attribute__((weak)) qemu_edid_refresh_rate_mhz;
++
+ static const struct edid_mode {
+     uint32_t xres;
+     uint32_t yres;
+@@ -387,7 +390,9 @@ void qemu_edid_generate(uint8_t *edid, size_t size,
+     uint8_t *dta = NULL;
+     uint8_t *did = NULL;
+     uint32_t width_mm, height_mm;
+-    uint32_t refresh_rate = info->refresh_rate ? info->refresh_rate : 75000;
++    uint32_t refresh_rate = info->refresh_rate ? info->refresh_rate :
++                            qemu_edid_refresh_rate_mhz ? qemu_edid_refresh_rate_mhz :
++                            120000;
+     uint32_t dpi = 100; /* if no width_mm/height_mm */
+     uint32_t large_screen = 0;
+ 
+diff --git a/vendor/qemu/hw/display/virtio-gpu-virgl.c b/vendor/qemu/hw/display/virtio-gpu-virgl.c
+index f71f287d94..5d9b267966 100644
+--- a/vendor/qemu/hw/display/virtio-gpu-virgl.c
++++ b/vendor/qemu/hw/display/virtio-gpu-virgl.c
+@@ -24,6 +24,18 @@
+ 
+ #include <virglrenderer.h>
+ 
++#ifdef _WIN32
++/*
++ * Windows-host video-accel support: virglrenderer's VA-API (virgl_video)
++ * interface is initialised with a DRM fd on Linux, but on Windows the D3D11
++ * Video Decoder backend ignores the fd and enumerates adapters directly.
++ */
++static int virgl_get_drm_fd_stub(void *opaque)
++{
++    return -1;
++}
++#endif
++
+ /*
+  * VIRGL_CHECK_VERSION available since libvirglrenderer 1.0.1 and was fixed
+  * in 1.1.0. Undefine bugged version of the macro and provide our own.
+@@ -1385,6 +1397,9 @@ static struct virgl_renderer_callbacks virtio_gpu_3d_cbs = {
+     .make_current        = virgl_make_context_current,
+ #if VIRGL_VERSION_MAJOR >= 1
+     .write_context_fence = virgl_write_context_fence,
++#ifdef _WIN32
++    .get_drm_fd          = virgl_get_drm_fd_stub,
++#endif
+ #endif
+ };
+ 
+@@ -1421,7 +1436,7 @@ static void virtio_gpu_fence_poll(void *opaque)
+     virgl_renderer_poll();
+     virtio_gpu_process_cmdq(g);
+     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
+-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
++        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
+     }
+ }
+ 
+@@ -1474,6 +1489,11 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+     uint32_t flags = 0;
+     VirtIOGPUGL *gl = VIRTIO_GPU_GL(g);
+ 
++#ifdef VIRGL_RENDERER_USE_VIDEO
++    /* Enable virglrenderer's video backend (D3D11 DXVA on Windows, env-gated). */
++    flags |= VIRGL_RENDERER_USE_VIDEO;
++#endif
++
+ #if VIRGL_RENDERER_CALLBACKS_VERSION >= 4
+     if (qemu_egl_display) {
+         virtio_gpu_3d_cbs.version = 4;
+diff --git a/vendor/qemu/include/ui/console.h b/vendor/qemu/include/ui/console.h
+index 3634956949..cec37aa52e 100644
+--- a/vendor/qemu/include/ui/console.h
++++ b/vendor/qemu/include/ui/console.h
+@@ -36,9 +36,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(QemuFixedTextConsole, QEMU_FIXED_TEXT_CONSOLE)
+ #define QEMU_CAPS_LOCK_LED   (1 << 2)
+ 
+ /* in ms */
+-#define GUI_REFRESH_INTERVAL_DEFAULT    30
++#define GUI_REFRESH_INTERVAL_DEFAULT    1
+ #define GUI_REFRESH_INTERVAL_IDLE     3000
+ 
++/* Global EDID refresh rate from -display refresh-rate= option (millihertz) */
++extern uint32_t qemu_edid_refresh_rate_mhz;
++
+ /* Color number is match to standard vga palette */
+ enum qemu_color_names {
+     QEMU_COLOR_BLACK   = 0,
+diff --git a/vendor/qemu/include/ui/sdl2.h b/vendor/qemu/include/ui/sdl2.h
+index 9daf5ecffa..ce09b280bf 100644
+--- a/vendor/qemu/include/ui/sdl2.h
++++ b/vendor/qemu/include/ui/sdl2.h
+@@ -26,6 +26,8 @@
+ # include "ui/egl-helpers.h"
+ #endif
+ 
++#define SDL2_REFRESH_INTERVAL_BUSY 1
++
+ struct sdl2_console {
+     DisplayGLCtx dgc;
+     DisplayChangeListener dcl;
+diff --git a/vendor/qemu/meson.build b/vendor/qemu/meson.build
+index 21fe54d3a3..3db3456701 100644
+--- a/vendor/qemu/meson.build
++++ b/vendor/qemu/meson.build
+@@ -1439,6 +1439,11 @@ if not get_option('virglrenderer').auto() or have_system or have_vhost_user_gpu
+   virgl = dependency('virglrenderer',
+                      method: 'pkg-config',
+                      required: get_option('virglrenderer'))
++  if virgl.found()
++    # VIRGL_RENDERER_USE_VIDEO and get_drm_fd live behind the unstable-APIs gate.
++    virgl = declare_dependency(compile_args: '-DVIRGL_RENDERER_UNSTABLE_APIS',
++                               dependencies: virgl)
++  endif
+ endif
+ rutabaga = not_found
+ if not get_option('rutabaga_gfx').auto() or have_system or have_vhost_user_gpu
+diff --git a/vendor/qemu/qapi/ui.json b/vendor/qemu/qapi/ui.json
+index f9e796ca1e..c1bae16d55 100644
+--- a/vendor/qemu/qapi/ui.json
++++ b/vendor/qemu/qapi/ui.json
+@@ -1584,6 +1584,9 @@
+ #
+ # @gl: Enable OpenGL support (default: off).
+ #
++# @refresh-rate: EDID refresh rate in millihertz, e.g. 120000 for
++#     120Hz (default: 120000).  (since: 11.0)
++#
+ # Since: 2.12
+ ##
+ { 'union'   : 'DisplayOptions',
+@@ -1591,7 +1594,8 @@
+                 '*full-screen'   : 'bool',
+                 '*window-close'  : 'bool',
+                 '*show-cursor'   : 'bool',
+-                '*gl'            : 'DisplayGLMode' },
++                '*gl'            : 'DisplayGLMode',
++                '*refresh-rate'  : 'uint32' },
+   'discriminator' : 'type',
+   'data'    : {
+       'gtk': { 'type': 'DisplayGTK', 'if': 'CONFIG_GTK' },
+diff --git a/vendor/qemu/system/vl.c b/vendor/qemu/system/vl.c
+index e7b759d544..69494ac807 100644
+--- a/vendor/qemu/system/vl.c
++++ b/vendor/qemu/system/vl.c
+@@ -2865,6 +2865,62 @@ void qmp_x_exit_preconfig(Error **errp)
+     }
+ }
+ 
++#ifdef _WIN32
++#include <mmsystem.h>
++/*
++ * Windows platform timer resolution optimization.
++ * Default Windows timer is 15.6ms which quantizes 1ms fence polling intervals.
++ * Request 0.5ms via NtSetTimerResolution (falling back to timeBeginPeriod(1)).
++ */
++typedef LONG (WINAPI *pNtSetTimerResolution)(ULONG, BOOLEAN, PULONG);
++typedef LONG (WINAPI *pNtQueryTimerResolution)(PULONG, PULONG, PULONG);
++static ULONG win32_timer_prev_resolution;
++static pNtSetTimerResolution win32_NtSetTimerResolution;
++
++static void win32_restore_timer_resolution(void)
++{
++    if (win32_NtSetTimerResolution) {
++        ULONG actual;
++        win32_NtSetTimerResolution(win32_timer_prev_resolution, TRUE, &actual);
++    }
++}
++
++static void win32_enable_high_res_timers(void)
++{
++    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
++    if (!ntdll) {
++        goto fallback;
++    }
++
++    pNtQueryTimerResolution query = (pNtQueryTimerResolution)
++        GetProcAddress(ntdll, "NtQueryTimerResolution");
++    win32_NtSetTimerResolution = (pNtSetTimerResolution)
++        GetProcAddress(ntdll, "NtSetTimerResolution");
++    if (!query || !win32_NtSetTimerResolution) {
++        goto fallback;
++    }
++
++    ULONG min_res, max_res, cur_res;
++    if (query(&min_res, &max_res, &cur_res) != 0) {
++        goto fallback;
++    }
++
++    /* max_res is in 100ns units; 5000 = 0.5ms */
++    if (max_res <= 5000) {
++        ULONG actual;
++        win32_timer_prev_resolution = cur_res;
++        if (win32_NtSetTimerResolution(5000, TRUE, &actual) == 0) {
++            atexit(win32_restore_timer_resolution);
++            return;
++        }
++    }
++
++fallback:
++    win32_NtSetTimerResolution = NULL;
++    timeBeginPeriod(1);
++}
++#endif /* _WIN32 */
++
+ void qemu_init(int argc, char **argv)
+ {
+     QemuOpts *icount_opts = NULL, *accel_opts = NULL;
+@@ -2875,6 +2931,10 @@ void qemu_init(int argc, char **argv)
+     bool userconfig = true;
+     FILE *vmstate_dump_file = NULL;
+ 
++#ifdef _WIN32
++    win32_enable_high_res_timers();
++#endif
++
+     qemu_add_opts(&qemu_drive_opts);
+     qemu_add_drive_opts(&qemu_legacy_drive_opts);
+     qemu_add_drive_opts(&qemu_common_drive_opts);
+diff --git a/vendor/qemu/ui/console.c b/vendor/qemu/ui/console.c
+index 85bd5c10f5..dd6f4fa91d 100644
+--- a/vendor/qemu/ui/console.c
++++ b/vendor/qemu/ui/console.c
+@@ -27,6 +27,8 @@
+ #include "ui/console.h"
+ #include "ui/vgafont.h"
+ #include "hw/core/qdev.h"
++
++uint32_t qemu_edid_refresh_rate_mhz;
+ #include "qapi/error.h"
+ #include "qapi/qapi-builtin-type-infos.h"
+ #include "qapi/qapi-commands-ui.h"
+@@ -1435,6 +1437,9 @@ bool qemu_display_find_default(DisplayOptions *opts)
+ 
+ void qemu_display_early_init(DisplayOptions *opts)
+ {
++    if (opts->has_refresh_rate && opts->refresh_rate) {
++        qemu_edid_refresh_rate_mhz = opts->refresh_rate;
++    }
+     assert(opts->type < DISPLAY_TYPE__MAX);
+     if (opts->type == DISPLAY_TYPE_NONE) {
+         return;
+diff --git a/vendor/qemu/ui/sdl2-gl.c b/vendor/qemu/ui/sdl2-gl.c
+index f41fc8bb96..b8542dd0bf 100644
+--- a/vendor/qemu/ui/sdl2-gl.c
++++ b/vendor/qemu/ui/sdl2-gl.c
+@@ -246,12 +246,17 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
+     }
+ 
+     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
++    SDL_GL_SetSwapInterval(0);
+ 
+     SDL_GetWindowSize(scon->real_window, &ww, &wh);
+     egl_fb_setup_default(&scon->win_fb, ww, wh, 0, 0);
+     egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);
+ 
+     SDL_GL_SwapWindow(scon->real_window);
++
++    /* Keep poll rate high while frames are being presented */
++    scon->idle_counter = 0;
++    scon->dcl.update_interval = SDL2_REFRESH_INTERVAL_BUSY;
+ }
+ 
+ #ifdef CONFIG_GBM
+diff --git a/vendor/qemu/ui/sdl2.c b/vendor/qemu/ui/sdl2.c
+index 1c97d23a47..aabe33851f 100644
+--- a/vendor/qemu/ui/sdl2.c
++++ b/vendor/qemu/ui/sdl2.c
+@@ -58,7 +58,6 @@ static int guest_x, guest_y;
+ static SDL_Cursor *guest_sprite;
+ static Notifier mouse_mode_notifier;
+ 
+-#define SDL2_REFRESH_INTERVAL_BUSY 10
+ #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
+                              / SDL2_REFRESH_INTERVAL_BUSY + 1)
+ 
+@@ -124,7 +123,9 @@ void sdl2_window_create(struct sdl2_console *scon)
+         SDL_GL_SetSwapInterval(0);
+ 
+ #ifdef CONFIG_OPENGL
+-        qemu_egl_display = eglGetCurrentDisplay();
++        if (epoxy_has_egl()) {
++            qemu_egl_display = eglGetCurrentDisplay();
++        }
+ #endif
+     } else {
+         /* The SDL renderer is only used by sdl2-2D, when OpenGL is disabled */
+@@ -296,22 +297,39 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
+     }
+ }
+ 
+-static void sdl_mouse_mode_change(Notifier *notify, void *data)
++/*
++ * Mouse mode change is deferred to the main thread because the notifier
++ * can fire from the I/O thread (e.g. when the USB/virtio tablet initializes
++ * in the guest OS). Calling SDL from non-SDL threads deadlocks on Windows.
++ */
++static volatile bool pending_mouse_mode_change;
++
++static void sdl_apply_pending_mouse_mode(struct sdl2_console *scon)
+ {
+-    if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
++    if (!pending_mouse_mode_change) {
++        return;
++    }
++    pending_mouse_mode_change = false;
++
++    if (qemu_input_is_absolute(scon->dcl.con)) {
+         if (!absolute_enabled) {
+             absolute_enabled = 1;
+             SDL_SetRelativeMouseMode(SDL_FALSE);
+-            absolute_mouse_grab(&sdl2_console[0]);
++            absolute_mouse_grab(scon);
+         }
+     } else if (absolute_enabled) {
+         if (!gui_fullscreen) {
+-            sdl_grab_end(&sdl2_console[0]);
++            sdl_grab_end(scon);
+         }
+         absolute_enabled = 0;
+     }
+ }
+ 
++static void sdl_mouse_mode_change(Notifier *notify, void *data)
++{
++    pending_mouse_mode_change = true;
++}
++
+ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
+                                  int x, int y, int state)
+ {
+@@ -668,6 +686,9 @@ void sdl2_poll_events(struct sdl2_console *scon)
+     bool allow_close = true;
+     int idle = 1;
+ 
++    /* Apply deferred mouse mode change from I/O thread */
++    sdl_apply_pending_mouse_mode(scon);
++
+     if (scon->last_vm_running != runstate_is_running()) {
+         scon->last_vm_running = runstate_is_running();
+         sdl_update_caption(scon);
+@@ -906,6 +927,11 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
+     SDL_Surface *icon = NULL;
+     char *dir;
+ 
++#ifdef SDL_HINT_WINDOWS_DPI_AWARENESS
++    /* Mark as DPI aware so Windows doesn't blur-scale the VM window */
++    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
++#endif
++
+     assert(o->type == DISPLAY_TYPE_SDL);
+ 
+     if (SDL_GetHintBoolean("QEMU_ENABLE_SDL_LOGGING", SDL_FALSE)) {
+@@ -917,6 +943,15 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
+                 SDL_GetError());
+         exit(1);
+     }
++
++    /* Set EDID refresh rate to match the host monitor */
++    if (!qemu_edid_refresh_rate_mhz) {
++        SDL_DisplayMode mode;
++        if (SDL_GetCurrentDisplayMode(0, &mode) == 0 &&
++            mode.refresh_rate > 0) {
++            qemu_edid_refresh_rate_mhz = mode.refresh_rate * 1000;
++        }
++    }
+ #ifdef SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR /* only available since SDL 2.0.8 */
+     SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
+ #endif

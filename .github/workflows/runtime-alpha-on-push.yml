@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths-ignore:
       - "packaging/windows-runtime/**"
+      - "packaging/windows-virtio/**"
       - ".github/workflows/**"
       - "docs/**"
       - "*.md"

@@ -1,0 +1,232 @@
+name: Publish qemu-virtio Runtime Preview
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "packaging/windows-virtio/**"
+  workflow_dispatch:
+    inputs:
+      virglrenderer_rev:
+        description: "cmspam/winq-emu-virglrenderer commit SHA"
+        required: false
+        default: "e80354b8f5a0dedc62374b905a181874682659cc"
+      release_id:
+        description: "Optional release ID suffix (empty = 7-char repo HEAD SHA)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish verified preview as a GitHub alpha prerelease (tag virtio-<id>)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-qemu-virtio-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release ID
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_ID: ${{ inputs.release_id }}
+          VIRGL_REV: ${{ inputs.virglrenderer_rev || 'e80354b8f5a0dedc62374b905a181874682659cc' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $short = (git rev-parse --short=7 HEAD).Trim()
+          $id = if ($env:INPUT_ID.Trim()) { $env:INPUT_ID.Trim() } else { $short }
+          if ($id -notmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{1,48}$') {
+            throw "Invalid release_id: $id"
+          }
+          "RELEASE_ID=$id" >> $env:GITHUB_ENV
+          "SHORT_SHA=$short" >> $env:GITHUB_ENV
+          "VIRGL_REV=$env:VIRGL_REV" >> $env:GITHUB_ENV
+          Write-Host "Planned qemu-virtio release: virtio-$id (repo=$short, virglrenderer=$env:VIRGL_REV)"
+
+      - name: Setup MSYS2 UCRT64
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git diffutils make zstd tar bzip2 gnupg
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-pixman
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-libepoxy
+            mingw-w64-ucrt-x86_64-vulkan-headers
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-yaml
+            mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libslirp
+            mingw-w64-ucrt-x86_64-spice-protocol
+            mingw-w64-ucrt-x86_64-gnutls
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-usbredir
+
+      - name: Build patched winq-emu-virglrenderer (Windows Venus + VirGL + DXVA)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="$(cygpath -u "$GITHUB_WORKSPACE")"
+          work="$(cygpath -u "$RUNNER_TEMP")/winq-virglrenderer"
+          rm -rf "$work"
+          git init -q "$work"
+          git -C "$work" remote add origin https://github.com/cmspam/winq-emu-virglrenderer.git
+          git -C "$work" fetch -q --depth 1 origin "$VIRGL_REV"
+          git -C "$work" checkout -q --detach "$VIRGL_REV"
+          for p in "$repo"/packaging/windows-virtio/patches/virglrenderer/*.patch; do
+            [[ -f "$p" ]] || continue
+            echo "Applying virglrenderer patch: $(basename "$p")"
+            git -C "$work" apply --verbose "$p"
+          done
+          cd "$work"
+          meson setup builddir --prefix=/ucrt64 --buildtype=release \
+            -Dvenus=true -Dvideo=true -Dtests=false
+          ninja -C builddir
+          ninja -C builddir install
+          echo "VIRGL_DIR=$(cygpath -w "$work")" >> "$GITHUB_ENV"
+
+      - name: Build patched vendor/qemu (WHPX + VirtIO-GPU Venus/VirGL + SDL2 GL)
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          repo="$(cygpath -u "$GITHUB_WORKSPACE")"
+          qemu_work="$(cygpath -u "$RUNNER_TEMP")/qemu-work"
+          build="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-build"
+          stage="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-stage"
+          rm -rf "$qemu_work" "$build" "$stage"
+          mkdir -p "$qemu_work/vendor/qemu" "$build" "$stage"
+          git init -q "$qemu_work"
+          # Export clean vendor/qemu copy so main repo checkout stays pristine for source archival.
+          git -C "$repo" archive HEAD:vendor/qemu | tar -xf - -C "$qemu_work/vendor/qemu"
+          for p in "$repo"/packaging/windows-virtio/patches/qemu/*.patch; do
+            [[ -f "$p" ]] || continue
+            echo "Applying QEMU patch: $(basename "$p")"
+            git -C "$qemu_work" apply --verbose "$p"
+          done
+          cd "$build"
+          "$qemu_work/vendor/qemu/configure" \
+            --target-list=x86_64-softmmu \
+            --prefix=/qemu-virtio \
+            --bindir=bin \
+            --disable-reims-vgpu \
+            --enable-whpx \
+            --enable-opengl \
+            --enable-virglrenderer \
+            --enable-sdl \
+            --disable-gtk \
+            --enable-slirp \
+            --enable-spice-protocol \
+            --enable-libusb \
+            --enable-usb-redir \
+            --enable-gnutls \
+            --disable-guest-agent \
+            --disable-docs \
+            --disable-tests \
+            --disable-plugins \
+            --disable-werror
+          ninja
+          DESTDIR="$(cygpath -w "$stage")" ninja install >/dev/null
+          echo "QEMU_STAGE_DIR=$(cygpath -w "$stage")" >> "$GITHUB_ENV"
+
+      - name: Package qemu-virtio alpha runtime, symbols, and compliant source archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'virtio-releases'
+          & ./packaging/windows-virtio/scripts/pack-virtio-runtime.ps1 `
+            -RepoDir $env:GITHUB_WORKSPACE `
+            -VirglRepo $env:VIRGL_DIR `
+            -StagedQemuDir $env:QEMU_STAGE_DIR `
+            -Msys2 '${{ steps.msys2.outputs.msys2-location }}' `
+            -OutDir $outDir `
+            -TempRoot $env:RUNNER_TEMP `
+            -ReleaseId $env:RELEASE_ID `
+            -FullCommit $env:GITHUB_SHA `
+            -VirglCommit $env:VIRGL_REV `
+            -Channel alpha `
+            -UpstreamRepo $env:GITHUB_REPOSITORY
+          "OUT_DIR=$outDir" >> $env:GITHUB_ENV
+
+      - name: Alpha entry gate
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zstd = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'usr\bin\zstd.exe'
+          & ./packaging/windows-virtio/scripts/check-virtio-alpha.ps1 `
+            -OutDir $env:OUT_DIR `
+            -ReleaseId $env:RELEASE_ID `
+            -Zstd $zstd `
+            -TempRoot $env:RUNNER_TEMP
+
+      - name: Upload alpha workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-virtio-win-x64-${{ env.RELEASE_ID }}-alpha
+          path: |
+            ${{ env.OUT_DIR }}/qemu-virtio-*.tar.zst
+            ${{ env.OUT_DIR }}/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish alpha prerelease (never stable)
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $id = $env:RELEASE_ID
+          $tag = "virtio-$id"
+          $dir = $env:OUT_DIR
+          $assets = @(
+            "qemu-virtio-win-x64-$id.tar.zst",
+            "qemu-virtio-symbols-$id.tar.zst",
+            "qemu-virtio-src-$id.tar.zst",
+            "qemu-virtio-msys2-src-$id.tar.zst",
+            "SHA256SUMS.txt"
+          ) | ForEach-Object { Join-Path $dir $_ }
+          $notes = @"
+          **Alpha** ``qemu-virtio`` portable runtime (``$id``) for Windows x64 non-macOS VMs (Linux / Android / Windows).
+
+          - Base QEMU tree: ``$env:GITHUB_REPOSITORY@$env:SHORT_SHA``
+          - virglrenderer: ``cmspam/winq-emu-virglrenderer@$env:VIRGL_REV``
+          - Local patches, detached debug symbols, upstream source archive, and gpgv-verified MSYS2 copyleft source archive are attached alongside ``SHA256SUMS.txt``.
+          - Promotion to **stable** requires real-host WHPX + GPU smoke testing and human approval.
+
+          Build: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+          "@
+          # Replace existing prerelease tag if re-published for the same ID, else create.
+          $exists = gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE) { throw "gh release upload failed ($LASTEXITCODE)" }
+          } else {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+              --prerelease --latest=false --title "QEMU VirtIO-GPU Runtime $tag (alpha)" --notes $notes
+            if ($LASTEXITCODE) { throw "gh release create failed ($LASTEXITCODE)" }
+          }
