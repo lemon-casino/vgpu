@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - "packaging/windows-virtio/**"
+      - ".github/workflows/runtime-virtio-preview.yml"
   workflow_dispatch:
     inputs:
       virglrenderer_rev:
@@ -115,22 +116,17 @@ jobs:
         run: |
           set -euo pipefail
           repo="$(cygpath -u "$GITHUB_WORKSPACE")"
-          qemu_work="$(cygpath -u "$RUNNER_TEMP")/qemu-work"
           build="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-build"
           stage="$(cygpath -u "$RUNNER_TEMP")/qemu-virtio-stage"
-          rm -rf "$qemu_work" "$build" "$stage"
-          mkdir -p "$qemu_work/vendor" "$build" "$stage"
-          git init -q "$qemu_work"
-          # Copy clean checked-out vendor/qemu (avoids Windows tar symlink extraction failure)
-          # while keeping main repo checkout pristine for source archival.
-          cp -a "$repo/vendor/qemu" "$qemu_work/vendor/qemu"
+          rm -rf "$build" "$stage"
+          mkdir -p "$build" "$stage"
           for p in "$repo"/packaging/windows-virtio/patches/qemu/*.patch; do
             [[ -f "$p" ]] || continue
             echo "Applying QEMU patch: $(basename "$p")"
-            git -C "$qemu_work" apply --verbose "$p"
+            git -c safe.directory='*' -C "$repo" apply --verbose "$p"
           done
           cd "$build"
-          "$qemu_work/vendor/qemu/configure" \
+          "$repo/vendor/qemu/configure" \
             --target-list=x86_64-softmmu \
             --prefix=/qemu-virtio \
             --bindir=bin \
@@ -152,6 +148,7 @@ jobs:
             --disable-werror
           ninja
           DESTDIR="$(cygpath -w "$stage")" ninja install >/dev/null
+          git -c safe.directory='*' -C "$repo" checkout -- vendor/qemu
           echo "QEMU_STAGE_DIR=$(cygpath -w "$stage")" >> "$GITHUB_ENV"
 
       - name: Package qemu-virtio alpha runtime, symbols, and compliant source archives
