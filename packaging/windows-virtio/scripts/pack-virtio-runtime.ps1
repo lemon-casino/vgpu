@@ -312,6 +312,7 @@ $manifest = [ordered]@{
         'ovmf-x64',
         'win32-native-aio',
         'win32-clipboard',
+        'win32-vm-icon',
         'win10-startup-ipis'
     )
     patches             = @($patchRecords.ToArray())
@@ -356,7 +357,7 @@ Write-Utf8 (Join-Path $srcDir 'REBUILD.md') @"
 
 ## Steps
 1. Extract ``winq-emu-virglrenderer.tar.zst``, apply ``packaging/windows-virtio/patches/virglrenderer/*.patch`` inside ``winq-emu-virglrenderer/``, build and install with ``meson setup builddir --prefix=/ucrt64 --buildtype=release -Dvenus=true -Dvideo=true -Dtests=false && ninja -C builddir install``.
-2. Extract ``vendor-qemu.tar.zst`` (extracts into ``vendor/qemu/``), apply ``packaging/windows-virtio/patches/qemu/*.patch`` from the parent directory (patch paths begin with ``vendor/qemu/``), configure ``vendor/qemu/configure`` with ``--target-list=x86_64-softmmu --disable-reims-vgpu --enable-whpx --enable-opengl --enable-virglrenderer --enable-sdl --disable-gtk --enable-slirp --enable-spice-protocol --enable-libusb --enable-usb-redir --enable-gnutls --disable-guest-agent --disable-docs --disable-tests --disable-plugins``, and build with ``ninja``.
+2. Extract ``vendor-qemu.tar.zst`` (extracts into ``vendor/qemu/``), apply ``packaging/windows-virtio/patches/qemu/*.patch`` from the parent directory (patch paths begin with ``vendor/qemu/``), optionally copy ``packaging/windows-virtio/icons/qemu-virtio.ico`` to ``vendor/qemu/pc-bios/qemu-nsis.ico``, configure ``vendor/qemu/configure`` with ``--target-list=x86_64-softmmu --disable-reims-vgpu --enable-whpx --enable-opengl --enable-virglrenderer --enable-sdl --disable-gtk --enable-slirp --enable-spice-protocol --enable-libusb --enable-usb-redir --enable-gnutls --disable-guest-agent --disable-docs --disable-tests --disable-plugins``, and build with ``ninja``.
 "@
 $srcArchive = Join-Path $OutDir "$srcName.tar.zst"
 Pack-TarZst $srcStageParent $srcName $srcArchive 3

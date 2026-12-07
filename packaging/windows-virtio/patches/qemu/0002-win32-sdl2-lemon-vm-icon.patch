@@ -1,0 +1,157 @@
+diff --git a/vendor/qemu/ui/sdl2.c b/vendor/qemu/ui/sdl2.c
+index aabe33851f..9fa02a395e 100644
+--- a/vendor/qemu/ui/sdl2.c
++++ b/vendor/qemu/ui/sdl2.c
+@@ -79,9 +79,110 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
+     return NULL;
+ }
+ 
++#if defined(_WIN32) && defined(SDL_VIDEO_DRIVER_WINDOWS)
++#include <windows.h>
++#include <wchar.h>
++
++static bool sdl2_win32_has_lemon_icon_env(void)
++{
++    const wchar_t *p = _wgetenv(L"LEMON_VM_ICON");
++    return p && p[0] != L'\0';
++}
++
++static void sdl2_win32_apply_lemon_icon(SDL_Window *window)
++{
++    const wchar_t *icon_path = _wgetenv(L"LEMON_VM_ICON");
++    SDL_SysWMinfo wmi;
++    HWND hwnd;
++    HMODULE user32;
++    UINT dpi = 96;
++    static HICON cached_small;
++    static HICON cached_big;
++    static UINT cached_dpi;
++
++    if (!window || !icon_path || icon_path[0] == L'\0') {
++        return;
++    }
++
++    SDL_VERSION(&wmi.version);
++    if (!SDL_GetWindowWMInfo(window, &wmi) || !wmi.info.win.window) {
++        return;
++    }
++    hwnd = wmi.info.win.window;
++
++    user32 = GetModuleHandleW(L"user32.dll");
++    if (user32) {
++        typedef UINT (WINAPI *pGetDpiForWindow)(HWND);
++        pGetDpiForWindow get_dpi =
++            (pGetDpiForWindow)(void *)GetProcAddress(user32, "GetDpiForWindow");
++        if (get_dpi) {
++            UINT d = get_dpi(hwnd);
++            if (d >= 96) {
++                dpi = d;
++            }
++        }
++    }
++
++    if (cached_dpi != dpi || (!cached_small && !cached_big)) {
++        typedef int (WINAPI *pGetSystemMetricsForDpi)(int, UINT);
++        pGetSystemMetricsForDpi metrics_dpi = NULL;
++        int sm_w, sm_h, big_w, big_h;
++        HICON s, b;
++
++        if (user32) {
++            metrics_dpi = (pGetSystemMetricsForDpi)(void *)GetProcAddress(
++                user32, "GetSystemMetricsForDpi");
++        }
++        if (metrics_dpi) {
++            sm_w = metrics_dpi(SM_CXSMICON, dpi);
++            sm_h = metrics_dpi(SM_CYSMICON, dpi);
++            big_w = metrics_dpi(SM_CXICON, dpi);
++            big_h = metrics_dpi(SM_CYICON, dpi);
++        } else {
++            sm_w = GetSystemMetrics(SM_CXSMICON);
++            sm_h = GetSystemMetrics(SM_CYSMICON);
++            big_w = GetSystemMetrics(SM_CXICON);
++            big_h = GetSystemMetrics(SM_CYICON);
++        }
++        if (sm_w <= 0) {
++            sm_w = 16;
++        }
++        if (sm_h <= 0) {
++            sm_h = 16;
++        }
++        if (big_w <= 0) {
++            big_w = 32;
++        }
++        if (big_h <= 0) {
++            big_h = 32;
++        }
++
++        s = (HICON)LoadImageW(NULL, icon_path, IMAGE_ICON,
++                              sm_w, sm_h, LR_LOADFROMFILE);
++        b = (HICON)LoadImageW(NULL, icon_path, IMAGE_ICON,
++                              big_w, big_h, LR_LOADFROMFILE);
++        if (s || b) {
++            cached_small = s;
++            cached_big = b;
++            cached_dpi = dpi;
++        }
++    }
++
++    if (cached_small) {
++        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)cached_small);
++    }
++    if (cached_big) {
++        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)cached_big);
++    }
++}
++#endif
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
++#if defined(_WIN32) && defined(SDL_VIDEO_DRIVER_WINDOWS)
++    bool defer_show = false;
++#endif
+ 
+     if (!scon->surface) {
+         return;
+@@ -96,6 +197,12 @@ void sdl2_window_create(struct sdl2_console *scon)
+     if (scon->hidden) {
+         flags |= SDL_WINDOW_HIDDEN;
+     }
++#if defined(_WIN32) && defined(SDL_VIDEO_DRIVER_WINDOWS)
++    if (!scon->hidden && sdl2_win32_has_lemon_icon_env()) {
++        flags |= SDL_WINDOW_HIDDEN;
++        defer_show = true;
++    }
++#endif
+ #ifdef CONFIG_OPENGL
+     if (scon->opengl) {
+         flags |= SDL_WINDOW_OPENGL;
+@@ -107,6 +214,14 @@ void sdl2_window_create(struct sdl2_console *scon)
+                                          surface_width(scon->surface),
+                                          surface_height(scon->surface),
+                                          flags);
++#if defined(_WIN32) && defined(SDL_VIDEO_DRIVER_WINDOWS)
++    if (scon->real_window) {
++        sdl2_win32_apply_lemon_icon(scon->real_window);
++        if (defer_show) {
++            SDL_ShowWindow(scon->real_window);
++        }
++    }
++#endif
+     if (scon->opengl) {
+         const char *driver = "opengl";
+ 
+@@ -1036,7 +1151,13 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
+ #endif
+     g_free(dir);
+     if (icon) {
++#if defined(_WIN32) && defined(SDL_VIDEO_DRIVER_WINDOWS)
++        if (!sdl2_win32_has_lemon_icon_env()) {
++            SDL_SetWindowIcon(sdl2_console[0].real_window, icon);
++        }
++#else
+         SDL_SetWindowIcon(sdl2_console[0].real_window, icon);
++#endif
+     }
+ 
+     mouse_mode_notifier.notify = sdl_mouse_mode_change;

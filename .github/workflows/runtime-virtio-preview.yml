@@ -125,6 +125,11 @@ jobs:
             echo "Applying QEMU patch: $(basename "$p")"
             git -c safe.directory='*' -C "$repo" apply --verbose "$p"
           done
+          orig_ico="$(cygpath -u "$RUNNER_TEMP")/orig-qemu-nsis.ico"
+          if [[ -f "$repo/packaging/windows-virtio/icons/qemu-virtio.ico" ]]; then
+            cp -f "$repo/vendor/qemu/pc-bios/qemu-nsis.ico" "$orig_ico"
+            cp -f "$repo/packaging/windows-virtio/icons/qemu-virtio.ico" "$repo/vendor/qemu/pc-bios/qemu-nsis.ico"
+          fi
           cd "$build"
           "$repo/vendor/qemu/configure" \
             --target-list=x86_64-softmmu \
@@ -148,6 +153,9 @@ jobs:
             --disable-werror
           ninja
           DESTDIR="$(cygpath -w "$stage")" ninja install >/dev/null
+          if [[ -f "$orig_ico" ]]; then
+            mv -f "$orig_ico" "$repo/vendor/qemu/pc-bios/qemu-nsis.ico"
+          fi
           mapfile -t applied_patches < <(printf '%s\n' "$repo"/packaging/windows-virtio/patches/qemu/*.patch | sort -r)
           for p in "${applied_patches[@]}"; do
             [[ -f "$p" ]] || continue
