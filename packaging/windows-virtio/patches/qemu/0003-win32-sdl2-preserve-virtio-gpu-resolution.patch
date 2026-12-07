@@ -1,0 +1,144 @@
+diff --git a/vendor/qemu/hw/display/edid-generate.c b/vendor/qemu/hw/display/edid-generate.c
+index 7d9061c1f3..6a27cce9b3 100644
+--- a/vendor/qemu/hw/display/edid-generate.c
++++ b/vendor/qemu/hw/display/edid-generate.c
+@@ -227,13 +227,13 @@ static void edid_desc_ranges(uint8_t *desc)
+ {
+     edid_desc_type(desc, 0xfd);
+ 
+-    /* vertical (50 -> 125 Hz) */
++    /* vertical (50 -> 255 Hz, covering 144/165/240 Hz high-refresh hosts) */
+     desc[5] =  50;
+-    desc[6] = 125;
++    desc[6] = 255;
+ 
+-    /* horizontal (30 -> 160 kHz) */
++    /* horizontal (30 -> 255 kHz) */
+     desc[7] =  30;
+-    desc[8] = 160;
++    desc[8] = 255;
+ 
+     /* max dot clock (2550 MHz) */
+     desc[9] = 2550 / 10;
+diff --git a/vendor/qemu/hw/display/virtio-vga.c b/vendor/qemu/hw/display/virtio-vga.c
+index 2ae649c91a..6ba759a147 100644
+--- a/vendor/qemu/hw/display/virtio-vga.c
++++ b/vendor/qemu/hw/display/virtio-vga.c
+@@ -52,6 +52,16 @@ static void virtio_vga_base_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info
+     VirtIOVGABase *vvga = opaque;
+     VirtIOGPUBase *g = vvga->vgpu;
+ 
++    /*
++     * Ignore early UI resize notifications while VGA compat mode is still
++     * driving the display (OVMF / SeaBIOS / GRUB), so firmware window sizes
++     * cannot overwrite the configured VirtIO-GPU xres/yres before the guest
++     * VirtIO-GPU driver reads EDID/display info and enables its scanout.
++     */
++    if (!g->enable) {
++        return;
++    }
++
+     if (g->hw_ops->ui_info) {
+         g->hw_ops->ui_info(g, idx, info);
+     }
+diff --git a/vendor/qemu/include/ui/sdl2.h b/vendor/qemu/include/ui/sdl2.h
+index ce09b280bf..527516b167 100644
+--- a/vendor/qemu/include/ui/sdl2.h
++++ b/vendor/qemu/include/ui/sdl2.h
+@@ -48,6 +48,9 @@ struct sdl2_console {
+     SDL_GLContext winctx;
+     QKbdState *kbd;
+     bool has_dmabuf;
++    bool programmatic_resize_pending;
++    int programmatic_resize_w;
++    int programmatic_resize_h;
+ #ifdef CONFIG_OPENGL
+     QemuGLShader *gls;
+     egl_fb guest_fb;
+diff --git a/vendor/qemu/ui/sdl2.c b/vendor/qemu/ui/sdl2.c
+index 9fa02a395e..43cb88c949 100644
+--- a/vendor/qemu/ui/sdl2.c
++++ b/vendor/qemu/ui/sdl2.c
+@@ -177,6 +177,43 @@ static void sdl2_win32_apply_lemon_icon(SDL_Window *window)
+ }
+ #endif
+ 
++/*
++ * Drop SDL_WINDOWEVENT_RESIZED queued synchronously by programmatic
++ * SDL_CreateWindow / SDL_SetWindowSize calls (notably under sdl2-compat /
++ * SDL3 on Windows) and record the post-resize window size so any deferred
++ * resize notification for the same geometry is also ignored. Genuine user
++ * or WM resizes still flow through qemu_console_set_ui_info().
++ */
++static int SDLCALL sdl2_drop_window_resized_filter(void *userdata,
++                                                   SDL_Event *ev)
++{
++    uint32_t win_id = *(uint32_t *)userdata;
++
++    if (ev->type == SDL_WINDOWEVENT &&
++        ev->window.windowID == win_id &&
++        ev->window.event == SDL_WINDOWEVENT_RESIZED) {
++        return 0;
++    }
++    return 1;
++}
++
++static void sdl2_mark_programmatic_resize(struct sdl2_console *scon)
++{
++    uint32_t win_id;
++    int w = 0, h = 0;
++
++    if (!scon->real_window) {
++        return;
++    }
++
++    win_id = SDL_GetWindowID(scon->real_window);
++    SDL_FilterEvents(sdl2_drop_window_resized_filter, &win_id);
++    SDL_GetWindowSize(scon->real_window, &w, &h);
++    scon->programmatic_resize_pending = true;
++    scon->programmatic_resize_w = w;
++    scon->programmatic_resize_h = h;
++}
++
+ void sdl2_window_create(struct sdl2_console *scon)
+ {
+     int flags = 0;
+@@ -248,6 +285,7 @@ void sdl2_window_create(struct sdl2_console *scon)
+     }
+ 
+     sdl_update_caption(scon);
++    sdl2_mark_programmatic_resize(scon);
+ }
+ 
+ void sdl2_window_destroy(struct sdl2_console *scon)
+@@ -266,6 +304,7 @@ void sdl2_window_destroy(struct sdl2_console *scon)
+     }
+     SDL_DestroyWindow(scon->real_window);
+     scon->real_window = NULL;
++    scon->programmatic_resize_pending = false;
+ }
+ 
+ void sdl2_window_resize(struct sdl2_console *scon)
+@@ -277,6 +316,7 @@ void sdl2_window_resize(struct sdl2_console *scon)
+     SDL_SetWindowSize(scon->real_window,
+                       surface_width(scon->surface),
+                       surface_height(scon->surface));
++    sdl2_mark_programmatic_resize(scon);
+ }
+ 
+ static void sdl2_redraw(struct sdl2_console *scon)
+@@ -734,6 +774,14 @@ static void handle_windowevent(SDL_Event *ev)
+ 
+     switch (ev->window.event) {
+     case SDL_WINDOWEVENT_RESIZED:
++        if (scon->programmatic_resize_pending &&
++            ev->window.data1 == scon->programmatic_resize_w &&
++            ev->window.data2 == scon->programmatic_resize_h) {
++            scon->programmatic_resize_pending = false;
++            sdl2_redraw(scon);
++            break;
++        }
++        scon->programmatic_resize_pending = false;
+         {
+             QemuUIInfo info = {
+                 .width = ev->window.data1,
