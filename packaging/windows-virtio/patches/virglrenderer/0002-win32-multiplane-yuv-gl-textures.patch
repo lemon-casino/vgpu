@@ -1,0 +1,431 @@
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 192b4e0..7ba053c 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -596,6 +596,7 @@ struct vrend_sampler_view {
+    GLuint srgb_decode;
+    GLuint levels;
+    bool emulated_rect;
++   bool borrowed_gl_id;
+    struct vrend_resource *texture;
+ };
+ 
+@@ -906,6 +907,13 @@ static struct vrend_format_table tex_conv_table[VIRGL_FORMAT_MAX_EXTENDED] =  {0
+ 
+ static uint32_t vrend_renderer_get_video_memory(void);
+ 
++static inline bool vrend_is_gl_planar_yuv_format(enum virgl_formats format)
++{
++   return format == VIRGL_FORMAT_YV12 ||
++          format == VIRGL_FORMAT_NV21 ||
++          format == VIRGL_FORMAT_NV12;
++}
++
+ static inline bool vrend_format_can_sample(enum virgl_formats format)
+ {
+    if (tex_conv_table[format].bindings & VIRGL_BIND_SAMPLER_VIEW)
+@@ -921,6 +929,19 @@ static inline bool vrend_format_can_sample(enum virgl_formats format)
+ 
+    uint32_t gbm_usage = GBM_BO_USE_TEXTURING;
+    return gbm_device_is_format_supported(gbm->device, gbm_format, gbm_usage);
++#elif defined(_WIN32)
++   /* Advertise YV12 and NV21 natively via per-plane GL R8/RG8 textures so
++    * Android minigbm_arcvm (HAL_PIXEL_FORMAT_YCbCr_420_888 -> YVU420_ANDROID
++    * -> VIRGL_FORMAT_YV12) allocates real multi-plane resources instead of
++    * falling back to stacked R8 emulation whose auxiliary sampler views fail
++    * in vrend_create_sampler_view. Intentionally keep NV12 unadvertised here
++    * because minigbm uses NV12 as its proxy check for Linux host GBM/blob mode. */
++   if (format == VIRGL_FORMAT_YV12)
++      return (tex_conv_table[VIRGL_FORMAT_R8_UNORM].bindings & VIRGL_BIND_SAMPLER_VIEW) != 0;
++   if (format == VIRGL_FORMAT_NV21)
++      return (tex_conv_table[VIRGL_FORMAT_R8_UNORM].bindings & VIRGL_BIND_SAMPLER_VIEW) != 0 &&
++             (tex_conv_table[VIRGL_FORMAT_R8G8_UNORM].bindings & VIRGL_BIND_SAMPLER_VIEW) != 0;
++   return false;
+ #else
+    return false;
+ #endif
+@@ -958,7 +979,8 @@ static inline bool vrend_format_can_scanout(enum virgl_formats format)
+ 
+    return gbm_device_is_format_supported(gbm->device, gbm_format, GBM_BO_USE_SCANOUT);
+ #else
+-   (void)format;
++   if (vrend_is_gl_planar_yuv_format(format) || format == VIRGL_FORMAT_P010)
++      return false;
+    return true;
+ #endif
+ }
+@@ -1286,7 +1308,7 @@ vrend_surface_reference(struct vrend_surface **ptr, struct vrend_surface *surf)
+ 
+ static void vrend_destroy_sampler_view(struct vrend_sampler_view *samp)
+ {
+-   if (samp->texture->gl_id != samp->gl_id)
++   if (samp->texture->gl_id != samp->gl_id && !samp->borrowed_gl_id)
+       glDeleteTextures(1, &samp->gl_id);
+    vrend_resource_reference(&samp->texture, NULL);
+    free(samp);
+@@ -2835,7 +2857,63 @@ int vrend_create_sampler_view(struct vrend_context *ctx,
+       if (view->u.tex.first_layer > 0 || view->u.tex.first_level > 0)
+          needs_view = true;
+ 
+-      if (needs_view &&
++      if (res->num_aux_planes > 1) {
++         uint32_t plane = (view->u.tex.last_layer == 0) ? view->u.tex.first_layer : 0;
++         if (plane >= (uint32_t)res->num_aux_planes || !res->aux_plane_gl_id[plane]) {
++            vrend_resource_reference(&view->texture, NULL);
++            FREE(view);
++            virgl_error("%s: Invalid planar YUV plane index (%u >= %u)\n",
++                        __func__, plane, (unsigned)res->num_aux_planes);
++            return EINVAL;
++         }
++
++         GLuint plane_tex = res->aux_plane_gl_id[plane];
++         GLenum plane_fmt = res->aux_plane_gl_internalformat[plane];
++
++         view->levels = 1;
++         if (has_bit(res->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
++             has_feature(feat_texture_view)) {
++            glGenTextures(1, &view->gl_id);
++            glTextureView(view->gl_id, view->target, plane_tex, plane_fmt,
++                          0, 1, 0, 1);
++            glBindTexture(view->target, view->gl_id);
++            if (vrend_state.use_gles) {
++               for (unsigned int i = 0; i < 4; ++i)
++                  glTexParameteri(view->target, GL_TEXTURE_SWIZZLE_R + i, view->gl_swizzle[i]);
++            } else {
++               glTexParameteriv(view->target, GL_TEXTURE_SWIZZLE_RGBA, view->gl_swizzle);
++            }
++            glBindTexture(view->target, 0);
++         } else {
++            view->gl_id = plane_tex;
++            view->borrowed_gl_id = (plane_tex != res->gl_id);
++            glBindTexture(view->target, view->gl_id);
++            if (vrend_state.use_gles) {
++               for (unsigned int i = 0; i < 4; ++i)
++                  glTexParameteri(view->target, GL_TEXTURE_SWIZZLE_R + i, view->gl_swizzle[i]);
++            } else {
++               glTexParameteriv(view->target, GL_TEXTURE_SWIZZLE_RGBA, view->gl_swizzle);
++            }
++            glBindTexture(view->target, 0);
++         }
++      } else if (needs_view &&
++          view->texture->target == GL_TEXTURE_2D &&
++          view->texture->base.array_size == 1 &&
++          view->texture->base.depth0 == 1 &&
++          view->u.tex.last_layer == 0 &&
++          view->u.tex.first_layer > 0 &&
++          view->u.tex.first_layer < (uint32_t)VIRGL_GBM_MAX_PLANES &&
++          !res->aux_plane_egl_image[view->u.tex.first_layer]) {
++         /* Non-GBM fallback when guest Mesa encodes res->metadata.plane > 0
++          * into first_layer (with last_layer=0) for an emulated single-layer 2D
++          * texture (e.g. NV12 on R8): clamp instead of failing with EINVAL and
++          * aborting the RenderThread/SurfaceFlinger command buffer. */
++         view->u.tex.first_layer = 0;
++         view->u.tex.last_layer = 0;
++         view->levels = (view->u.tex.last_level - view->u.tex.first_level) + 1;
++         if (view->levels == 0)
++            view->levels = 1;
++      } else if (needs_view &&
+           has_bit(view->texture->storage_bits, VREND_STORAGE_GL_IMMUTABLE) &&
+           has_feature(feat_texture_view)) {
+         GLenum internalformat = tex_conv_table[format].internalformat;
+@@ -8775,6 +8853,44 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+          return EINVAL;
+       }
+       gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;
++   } else if (vrend_is_gl_planar_yuv_format(format) &&
++              gr->target == GL_TEXTURE_2D &&
++              pr->nr_samples <= 1 &&
++              pr->width0 > 0 && pr->height0 > 0) {
++      const bool use_storage = has_feature(feat_texture_storage);
++      const unsigned num_planes = (format == VIRGL_FORMAT_YV12) ? 3u : 2u;
++      const GLsizei w0 = (GLsizei)pr->width0;
++      const GLsizei h0 = (GLsizei)pr->height0;
++      const GLsizei cw = (GLsizei)((pr->width0 + 1u) / 2u);
++      const GLsizei ch = (GLsizei)((pr->height0 + 1u) / 2u);
++
++      if (use_storage) {
++         glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, w0, h0);
++         gr->storage_bits |= VREND_STORAGE_GL_IMMUTABLE;
++      } else {
++         glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w0, h0, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
++         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
++      }
++      gr->aux_plane_gl_id[0] = gr->gl_id;
++      gr->aux_plane_gl_internalformat[0] = GL_R8;
++
++      for (unsigned p = 1; p < num_planes; p++) {
++         const GLenum p_ifmt = (format == VIRGL_FORMAT_YV12) ? GL_R8 : GL_RG8;
++         const GLenum p_fmt = (format == VIRGL_FORMAT_YV12) ? GL_RED : GL_RG;
++         glGenTextures(1, &gr->aux_plane_gl_id[p]);
++         glBindTexture(GL_TEXTURE_2D, gr->aux_plane_gl_id[p]);
++         if (use_storage) {
++            glTexStorage2D(GL_TEXTURE_2D, 1, p_ifmt, cw, ch);
++         } else {
++            glTexImage2D(GL_TEXTURE_2D, 0, p_ifmt, cw, ch, 0, p_fmt, GL_UNSIGNED_BYTE, NULL);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
++         }
++         gr->aux_plane_gl_internalformat[p] = p_ifmt;
++      }
++      gr->num_aux_planes = (uint8_t)num_planes;
++      glBindTexture(GL_TEXTURE_2D, gr->gl_id);
+    } else {
+       internalformat = tex_conv_table[format].internalformat;
+       glformat = tex_conv_table[format].glformat;
+@@ -8869,7 +8985,7 @@ static int vrend_resource_alloc_texture(struct vrend_resource *gr,
+       }
+    }
+ 
+-   if (!format_can_texture_storage) {
++   if (!has_bit(gr->storage_bits, VREND_STORAGE_GL_IMMUTABLE)) {
+       glTexParameteri(gr->target, GL_TEXTURE_BASE_LEVEL, 0);
+       glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, pr->last_level);
+    }
+@@ -8952,6 +9068,10 @@ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args
+ void vrend_renderer_resource_destroy(struct vrend_resource *res)
+ {
+    if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
++      for (unsigned i = 1; i < (unsigned)res->num_aux_planes && i < ARRAY_SIZE(res->aux_plane_gl_id); i++) {
++         if (res->aux_plane_gl_id[i])
++            glDeleteTextures(1, &res->aux_plane_gl_id[i]);
++      }
+       glDeleteTextures(1, &res->gl_id);
+    } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
+       glDeleteBuffers(1, &res->gl_id);
+@@ -10025,6 +10145,153 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
+    return 0;
+ }
+ 
++static int vrend_renderer_transfer_planar_yuv_gl(struct vrend_resource *res,
++                                                 const struct iovec *iov,
++                                                 int num_iovs,
++                                                 const struct vrend_transfer_info *info,
++                                                 int transfer_mode)
++{
++   const enum virgl_formats fmt = (enum virgl_formats)res->base.format;
++   const uint32_t w = res->base.width0;
++   const uint32_t h = res->base.height0;
++   const struct pipe_box *box = info->box;
++   int ret = 0;
++
++   if (!iov || num_iovs <= 0 || !box ||
++       box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0 ||
++       box->z != 0 || box->depth != 1 ||
++       (uint64_t)box->x + (uint64_t)box->width > w ||
++       (uint64_t)box->y + (uint64_t)box->height > h) {
++      return EINVAL;
++   }
++
++   const uint64_t iov_size = (uint64_t)vrend_get_iovec_size(iov, num_iovs);
++   if (info->offset > iov_size)
++      return EINVAL;
++
++   uint32_t hsub[3] = { 1, 2, 2 };
++   uint32_t vsub[3] = { 1, 2, 2 };
++   uint32_t bpp[3] = { 1, 1, 1 };
++   GLenum glfmt[3] = { GL_RED, GL_RED, GL_RED };
++   if (fmt == VIRGL_FORMAT_NV12 || fmt == VIRGL_FORMAT_NV21) {
++      bpp[1] = 2;
++      glfmt[1] = GL_RG;
++   }
++
++   uint32_t guest_stride0;
++   if (info->stride >= w) {
++      guest_stride0 = info->stride;
++   } else if (info->level >= w) {
++      guest_stride0 = info->level;
++   } else if (fmt == VIRGL_FORMAT_YV12 && (res->base.bind & VIRGL_BIND_SHARED)) {
++      /* Android HAL_PIXEL_FORMAT_YV12 (minigbm DRM_FORMAT_YVU420_ANDROID):
++       * luma stride = ALIGN(w, 32), chroma stride = luma_stride / 2 (16B aligned). */
++      const uint32_t android_s0 = (w + 31u) & ~31u;
++      const uint64_t android_need = info->offset +
++                                    (uint64_t)android_s0 * h +
++                                    2ull * (android_s0 / 2u) * ((h + 1u) / 2u);
++      guest_stride0 = (iov_size >= android_need) ? android_s0 : w;
++   } else {
++      guest_stride0 = w;
++   }
++
++   uint64_t guest_plane_offset = info->offset;
++   for (unsigned p = 0; p < (unsigned)res->num_aux_planes && p < 3u; p++) {
++      const uint32_t plane_w = (w + hsub[p] - 1u) / hsub[p];
++      const uint32_t plane_h = (h + vsub[p] - 1u) / vsub[p];
++      uint32_t plane_stride;
++      if (p == 0) {
++         plane_stride = guest_stride0;
++      } else if (fmt == VIRGL_FORMAT_YV12) {
++         plane_stride = (guest_stride0 + 1u) / 2u;
++      } else {
++         plane_stride = guest_stride0;
++      }
++      if (plane_stride < plane_w * bpp[p])
++         plane_stride = plane_w * bpp[p];
++
++      uint32_t sx = (uint32_t)box->x / hsub[p];
++      uint32_t sy = (uint32_t)box->y / vsub[p];
++      uint32_t sw = ((uint32_t)box->width + hsub[p] - 1u) / hsub[p];
++      uint32_t sh = ((uint32_t)box->height + vsub[p] - 1u) / vsub[p];
++      if (sx >= plane_w || sy >= plane_h) {
++         guest_plane_offset += (uint64_t)plane_h * plane_stride;
++         continue;
++      }
++      if (sx + sw > plane_w)
++         sw = plane_w - sx;
++      if (sy + sh > plane_h)
++         sh = plane_h - sy;
++      if (sw == 0 || sh == 0) {
++         guest_plane_offset += (uint64_t)plane_h * plane_stride;
++         continue;
++      }
++
++      const size_t row_bytes = (size_t)sw * bpp[p];
++      const uint64_t src_base = guest_plane_offset +
++                                (uint64_t)sy * plane_stride +
++                                (uint64_t)sx * bpp[p];
++      const uint64_t end_off = src_base + (uint64_t)(sh - 1u) * plane_stride + row_bytes;
++      if (end_off > iov_size) {
++         ret = EINVAL;
++         goto out;
++      }
++
++      if (transfer_mode == VIRGL_TRANSFER_TO_HOST) {
++         char *tmp = malloc(row_bytes * sh);
++         if (!tmp) {
++            ret = ENOMEM;
++            goto out;
++         }
++         if (plane_stride == row_bytes) {
++            vrend_read_from_iovec(iov, num_iovs, (size_t)src_base, tmp, row_bytes * sh);
++         } else {
++            for (uint32_t row = 0; row < sh; row++) {
++               vrend_read_from_iovec(iov, num_iovs,
++                                     (size_t)(src_base + (uint64_t)row * plane_stride),
++                                     tmp + (size_t)row * row_bytes, row_bytes);
++            }
++         }
++         glBindTexture(GL_TEXTURE_2D, res->aux_plane_gl_id[p]);
++         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++         glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
++         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
++         glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)sx, (GLint)sy,
++                         (GLsizei)sw, (GLsizei)sh, glfmt[p], GL_UNSIGNED_BYTE, tmp);
++         free(tmp);
++      } else if (transfer_mode == VIRGL_TRANSFER_FROM_HOST && !vrend_state.use_gles) {
++         const size_t full_row = (size_t)plane_w * bpp[p];
++         char *tmp = malloc(full_row * plane_h);
++         if (!tmp) {
++            ret = ENOMEM;
++            goto out;
++         }
++         glBindTexture(GL_TEXTURE_2D, res->aux_plane_gl_id[p]);
++         glPixelStorei(GL_PACK_ALIGNMENT, 1);
++         glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++         glGetTexImage(GL_TEXTURE_2D, 0, glfmt[p], GL_UNSIGNED_BYTE, tmp);
++         for (uint32_t row = 0; row < sh; row++) {
++            vrend_write_to_iovec(iov, num_iovs,
++                                 (size_t)(src_base + (uint64_t)row * plane_stride),
++                                 tmp + (size_t)(sy + row) * full_row + (size_t)sx * bpp[p],
++                                 row_bytes);
++         }
++         free(tmp);
++      }
++
++      guest_plane_offset += (uint64_t)plane_h * plane_stride;
++   }
++
++out:
++   if (transfer_mode == VIRGL_TRANSFER_TO_HOST)
++      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++   else if (!vrend_state.use_gles)
++      glPixelStorei(GL_PACK_ALIGNMENT, 4);
++   glBindTexture(GL_TEXTURE_2D, 0);
++   return ret;
++}
++
+ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+                                             struct vrend_resource *res,
+                                             const struct vrend_transfer_info *info,
+@@ -10059,6 +10326,13 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+    }
+ #endif
+ 
++   if (res->num_aux_planes > 1) {
++      int ret = vrend_renderer_transfer_planar_yuv_gl(res, iov, num_iovs, info, transfer_mode);
++      if (ret)
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
++      return ret;
++   }
++
+    if (!resource_contains_box(res, info->box, info->level)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
+       return EINVAL;
+@@ -10131,6 +10405,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
+       return EINVAL;
+    }
+ 
++   if (res->num_aux_planes > 1) {
++      int ret = vrend_renderer_transfer_planar_yuv_gl(res, info->iovec, (int)info->iovec_cnt,
++                                                      info, VIRGL_TRANSFER_TO_HOST);
++      if (ret)
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
++      return ret;
++   }
++
+    if (!resource_contains_box(res, info->box, info->level)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
+       return EINVAL;
+@@ -10163,6 +10445,14 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
+                                    struct vrend_resource *src_res,
+                                    const struct vrend_transfer_info *info)
+ {
++   if (dst_res->num_aux_planes > 1) {
++      int ret = vrend_renderer_transfer_planar_yuv_gl(dst_res, src_res->iov, (int)src_res->num_iovs,
++                                                      info, VIRGL_TRANSFER_TO_HOST);
++      if (ret)
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
++      return ret;
++   }
++
+    if (!resource_contains_box(dst_res, info->box, info->level)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
+       return EINVAL;
+@@ -10220,6 +10510,14 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
+                                              struct vrend_resource *src_res,
+                                              const struct vrend_transfer_info *info)
+ {
++   if (src_res->num_aux_planes > 1) {
++      int ret = vrend_renderer_transfer_planar_yuv_gl(src_res, dst_res->iov, (int)dst_res->num_iovs,
++                                                      info, VIRGL_TRANSFER_FROM_HOST);
++      if (ret)
++         vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
++      return ret;
++   }
++
+    if (!resource_contains_box(src_res, info->box, info->level)) {
+       vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, src_handle);
+       return EINVAL;
+@@ -12404,7 +12702,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+    for (i = 0; i < VIRGL_FORMAT_MAX; i++) {
+       enum virgl_formats fmt = (enum virgl_formats)i;
+       if (tex_conv_table[i].internalformat != 0 || fmt == VIRGL_FORMAT_YV12 ||
+-          fmt == VIRGL_FORMAT_NV12) {
++          fmt == VIRGL_FORMAT_NV12 || fmt == VIRGL_FORMAT_NV21) {
+          if (vrend_format_can_sample(fmt)) {
+             set_format_bit(&caps->v1.sampler, fmt);
+             if (vrend_format_can_render(fmt))
+diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
+index adb1213..8dbe044 100644
+--- a/src/vrend/vrend_renderer.h
++++ b/src/vrend/vrend_renderer.h
+@@ -104,6 +104,9 @@ struct vrend_resource {
+    uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
+    void *gbm_bo, *egl_image;
+    void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
++   GLuint aux_plane_gl_id[VIRGL_GBM_MAX_PLANES];
++   GLenum aux_plane_gl_internalformat[VIRGL_GBM_MAX_PLANES];
++   uint8_t num_aux_planes;
+ #ifdef WIN32
+    ID3D11Texture2D *d3d_tex2d;
+ #endif
