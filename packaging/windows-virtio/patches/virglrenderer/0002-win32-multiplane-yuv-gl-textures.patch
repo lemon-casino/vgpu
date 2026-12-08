@@ -1,5 +1,5 @@
 diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
-index 192b4e0..7ba053c 100644
+index 192b4e0..b796e10 100644
 --- a/src/vrend/vrend_renderer.c
 +++ b/src/vrend/vrend_renderer.c
 @@ -596,6 +596,7 @@ struct vrend_sampler_view {
@@ -182,21 +182,55 @@ index 192b4e0..7ba053c 100644
        glTexParameteri(gr->target, GL_TEXTURE_BASE_LEVEL, 0);
        glTexParameteri(gr->target, GL_TEXTURE_MAX_LEVEL, pr->last_level);
     }
-@@ -8952,6 +9068,10 @@ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args
+@@ -8952,6 +9068,17 @@ vrend_renderer_resource_create(const struct vrend_renderer_resource_create_args
  void vrend_renderer_resource_destroy(struct vrend_resource *res)
  {
     if (has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE)) {
++      for (unsigned i = 0; i < (unsigned)res->num_aux_planes && i < ARRAY_SIZE(res->aux_plane_pbo_id); i++) {
++         if (res->aux_plane_pbo_id[i])
++            glDeleteBuffers(1, &res->aux_plane_pbo_id[i]);
++      }
 +      for (unsigned i = 1; i < (unsigned)res->num_aux_planes && i < ARRAY_SIZE(res->aux_plane_gl_id); i++) {
 +         if (res->aux_plane_gl_id[i])
 +            glDeleteTextures(1, &res->aux_plane_gl_id[i]);
 +      }
++      free(res->aux_plane_xfer_buf);
++      res->aux_plane_xfer_buf = NULL;
++      res->aux_plane_xfer_buf_size = 0;
        glDeleteTextures(1, &res->gl_id);
     } else if (has_bit(res->storage_bits, VREND_STORAGE_GL_BUFFER)) {
        glDeleteBuffers(1, &res->gl_id);
-@@ -10025,6 +10145,153 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
+@@ -10025,6 +10152,221 @@ static int vrend_renderer_transfer_send_iov(struct vrend_context *ctx,
     return 0;
  }
  
++static char *vrend_ensure_planar_yuv_xfer_buf(struct vrend_resource *res, size_t need)
++{
++   if (res->aux_plane_xfer_buf_size >= need)
++      return res->aux_plane_xfer_buf;
++   char *nbuf = realloc(res->aux_plane_xfer_buf, need);
++   if (!nbuf)
++      return NULL;
++   res->aux_plane_xfer_buf = nbuf;
++   res->aux_plane_xfer_buf_size = need;
++   return nbuf;
++}
++
++static void vrend_copy_planar_rows_from_iov(const struct iovec *iov, int num_iovs,
++                                            uint64_t src_base, uint32_t plane_stride,
++                                            size_t row_bytes, uint32_t sh, char *dst)
++{
++   if (plane_stride == row_bytes) {
++      vrend_read_from_iovec(iov, num_iovs, (size_t)src_base, dst, row_bytes * sh);
++   } else {
++      for (uint32_t row = 0; row < sh; row++) {
++         vrend_read_from_iovec(iov, num_iovs,
++                               (size_t)(src_base + (uint64_t)row * plane_stride),
++                               dst + (size_t)row * row_bytes, row_bytes);
++      }
++   }
++}
++
 +static int vrend_renderer_transfer_planar_yuv_gl(struct vrend_resource *res,
 +                                                 const struct iovec *iov,
 +                                                 int num_iovs,
@@ -290,31 +324,70 @@ index 192b4e0..7ba053c 100644
 +      }
 +
 +      if (transfer_mode == VIRGL_TRANSFER_TO_HOST) {
-+         char *tmp = malloc(row_bytes * sh);
-+         if (!tmp) {
-+            ret = ENOMEM;
-+            goto out;
-+         }
-+         if (plane_stride == row_bytes) {
-+            vrend_read_from_iovec(iov, num_iovs, (size_t)src_base, tmp, row_bytes * sh);
-+         } else {
-+            for (uint32_t row = 0; row < sh; row++) {
-+               vrend_read_from_iovec(iov, num_iovs,
-+                                     (size_t)(src_base + (uint64_t)row * plane_stride),
-+                                     tmp + (size_t)row * row_bytes, row_bytes);
-+            }
-+         }
++         const size_t upload_bytes = row_bytes * sh;
 +         glBindTexture(GL_TEXTURE_2D, res->aux_plane_gl_id[p]);
 +         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-+         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 +         glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 +         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-+         glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)sx, (GLint)sy,
-+                         (GLsizei)sw, (GLsizei)sh, glfmt[p], GL_UNSIGNED_BYTE, tmp);
-+         free(tmp);
++
++         if (num_iovs == 1 && iov[0].iov_base &&
++             (plane_stride == row_bytes ||
++              (vrend_state.gl_major_ver >= 3 && (plane_stride % bpp[p]) == 0))) {
++            /* Zero-copy upload directly from a single contiguous guest iovec. */
++            const GLint row_len = (plane_stride == row_bytes) ? 0 : (GLint)(plane_stride / bpp[p]);
++            if (vrend_state.gl_major_ver >= 3)
++               glPixelStorei(GL_UNPACK_ROW_LENGTH, row_len);
++            glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)sx, (GLint)sy,
++                            (GLsizei)sw, (GLsizei)sh, glfmt[p], GL_UNSIGNED_BYTE,
++                            (const char *)iov[0].iov_base + (size_t)src_base);
++            if (vrend_state.gl_major_ver >= 3)
++               glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++         } else {
++            bool uploaded = false;
++            if (vrend_state.gl_major_ver >= 3)
++               glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++            if (vrend_state.gl_major_ver >= 3) {
++               /* Stream scattered guest pages into an orphaned per-plane PBO so
++                * the GL driver pulls texels asynchronously with a single copy
++                * and zero per-frame heap allocations. */
++               if (!res->aux_plane_pbo_id[p])
++                  glGenBuffers(1, &res->aux_plane_pbo_id[p]);
++               if (res->aux_plane_pbo_id[p]) {
++                  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, res->aux_plane_pbo_id[p]);
++                  glBufferData(GL_PIXEL_UNPACK_BUFFER, (GLsizeiptr)upload_bytes,
++                               NULL, GL_STREAM_DRAW);
++                  char *mapped = (char *)glMapBufferRange(
++                     GL_PIXEL_UNPACK_BUFFER, 0, (GLsizeiptr)upload_bytes,
++                     GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT |
++                     GL_MAP_UNSYNCHRONIZED_BIT);
++                  if (mapped) {
++                     vrend_copy_planar_rows_from_iov(iov, num_iovs, src_base,
++                                                     plane_stride, row_bytes, sh, mapped);
++                     if (glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER)) {
++                        glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)sx, (GLint)sy,
++                                        (GLsizei)sw, (GLsizei)sh, glfmt[p],
++                                        GL_UNSIGNED_BYTE, NULL);
++                        uploaded = true;
++                     }
++                  }
++                  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++               }
++            }
++            if (!uploaded) {
++               char *tmp = vrend_ensure_planar_yuv_xfer_buf(res, upload_bytes);
++               if (!tmp) {
++                  ret = ENOMEM;
++                  goto out;
++               }
++               vrend_copy_planar_rows_from_iov(iov, num_iovs, src_base,
++                                               plane_stride, row_bytes, sh, tmp);
++               glTexSubImage2D(GL_TEXTURE_2D, 0, (GLint)sx, (GLint)sy,
++                               (GLsizei)sw, (GLsizei)sh, glfmt[p], GL_UNSIGNED_BYTE, tmp);
++            }
++         }
 +      } else if (transfer_mode == VIRGL_TRANSFER_FROM_HOST && !vrend_state.use_gles) {
 +         const size_t full_row = (size_t)plane_w * bpp[p];
-+         char *tmp = malloc(full_row * plane_h);
++         char *tmp = vrend_ensure_planar_yuv_xfer_buf(res, full_row * plane_h);
 +         if (!tmp) {
 +            ret = ENOMEM;
 +            goto out;
@@ -329,17 +402,19 @@ index 192b4e0..7ba053c 100644
 +                                 tmp + (size_t)(sy + row) * full_row + (size_t)sx * bpp[p],
 +                                 row_bytes);
 +         }
-+         free(tmp);
 +      }
 +
 +      guest_plane_offset += (uint64_t)plane_h * plane_stride;
 +   }
 +
 +out:
-+   if (transfer_mode == VIRGL_TRANSFER_TO_HOST)
++   if (transfer_mode == VIRGL_TRANSFER_TO_HOST) {
++      if (vrend_state.gl_major_ver >= 3)
++         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
 +      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-+   else if (!vrend_state.use_gles)
++   } else if (!vrend_state.use_gles) {
 +      glPixelStorei(GL_PACK_ALIGNMENT, 4);
++   }
 +   glBindTexture(GL_TEXTURE_2D, 0);
 +   return ret;
 +}
@@ -347,7 +422,7 @@ index 192b4e0..7ba053c 100644
  static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
                                              struct vrend_resource *res,
                                              const struct vrend_transfer_info *info,
-@@ -10059,6 +10326,13 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
+@@ -10059,6 +10401,13 @@ static int vrend_renderer_transfer_internal(struct vrend_context *ctx,
     }
  #endif
  
@@ -361,7 +436,7 @@ index 192b4e0..7ba053c 100644
     if (!resource_contains_box(res, info->box, info->level)) {
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_TRANSFER_IOV_BOUNDS, res->gl_id);
        return EINVAL;
-@@ -10131,6 +10405,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
+@@ -10131,6 +10480,14 @@ int vrend_transfer_inline_write(struct vrend_context *ctx,
        return EINVAL;
     }
  
@@ -376,7 +451,7 @@ index 192b4e0..7ba053c 100644
     if (!resource_contains_box(res, info->box, info->level)) {
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
        return EINVAL;
-@@ -10163,6 +10445,14 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
+@@ -10163,6 +10520,14 @@ int vrend_renderer_copy_transfer3d(struct vrend_context *ctx,
                                     struct vrend_resource *src_res,
                                     const struct vrend_transfer_info *info)
  {
@@ -391,7 +466,7 @@ index 192b4e0..7ba053c 100644
     if (!resource_contains_box(dst_res, info->box, info->level)) {
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_ILLEGAL_CMD_BUFFER, dst_handle);
        return EINVAL;
-@@ -10220,6 +10510,14 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
+@@ -10220,6 +10585,14 @@ int vrend_renderer_copy_transfer3d_from_host(struct vrend_context *ctx,
                                               struct vrend_resource *src_res,
                                               const struct vrend_transfer_info *info)
  {
@@ -406,7 +481,7 @@ index 192b4e0..7ba053c 100644
     if (!resource_contains_box(src_res, info->box, info->level)) {
        vrend_report_context_error(ctx, VIRGL_ERROR_CTX_RESOURCE_OUT_OF_RANGE, src_handle);
        return EINVAL;
-@@ -12404,7 +12702,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+@@ -12404,7 +12777,7 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
     for (i = 0; i < VIRGL_FORMAT_MAX; i++) {
        enum virgl_formats fmt = (enum virgl_formats)i;
        if (tex_conv_table[i].internalformat != 0 || fmt == VIRGL_FORMAT_YV12 ||
@@ -416,15 +491,18 @@ index 192b4e0..7ba053c 100644
              set_format_bit(&caps->v1.sampler, fmt);
              if (vrend_format_can_render(fmt))
 diff --git a/src/vrend/vrend_renderer.h b/src/vrend/vrend_renderer.h
-index adb1213..8dbe044 100644
+index adb1213..389a723 100644
 --- a/src/vrend/vrend_renderer.h
 +++ b/src/vrend/vrend_renderer.h
-@@ -104,6 +104,9 @@ struct vrend_resource {
+@@ -104,6 +104,12 @@ struct vrend_resource {
     uint64_t mipmap_offsets[VR_MAX_TEXTURE_2D_LEVELS];
     void *gbm_bo, *egl_image;
     void *aux_plane_egl_image[VIRGL_GBM_MAX_PLANES];
 +   GLuint aux_plane_gl_id[VIRGL_GBM_MAX_PLANES];
++   GLuint aux_plane_pbo_id[VIRGL_GBM_MAX_PLANES];
 +   GLenum aux_plane_gl_internalformat[VIRGL_GBM_MAX_PLANES];
++   char *aux_plane_xfer_buf;
++   size_t aux_plane_xfer_buf_size;
 +   uint8_t num_aux_planes;
  #ifdef WIN32
     ID3D11Texture2D *d3d_tex2d;
