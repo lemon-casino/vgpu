@@ -224,8 +224,19 @@ for elf in "$ROOT/qemu/bin/qemu-system-x86_64" "$ROOT/qemu/bin/qemu-img" "$ROOT/
 done
 
 server_ldd="$(env -u LD_LIBRARY_PATH ldd "$ROOT/qemu/libexec/virgl_render_server")"
-grep -Eq "libvirglrenderer\.so[^[:space:]]*[[:space:]]+=>[[:space:]]+${ROOT}/qemu/lib/libvirglrenderer\.so" <<<"$server_ldd" || \
-  die "virgl_render_server did not resolve libvirglrenderer.so to $ROOT/qemu/lib/ via RPATH:\n$server_ldd"
+if grep -Fq "libvirglrenderer.so" <<<"$server_ldd"; then
+  grep -Eq "libvirglrenderer\.so[^[:space:]]*[[:space:]]+=>[[:space:]]+${ROOT}/qemu/lib/libvirglrenderer\.so" <<<"$server_ldd" || \
+    die "virgl_render_server did not resolve libvirglrenderer.so to $ROOT/qemu/lib/ via RPATH:\n$server_ldd"
+fi
+shopt -s nullglob
+for bundled_so in "$ROOT/qemu/lib"/*.so*; do
+  so_base="$(basename "$bundled_so")"
+  if grep -Eq "^[[:space:]]*${so_base}[[:space:]]+=>" <<<"$server_ldd"; then
+    grep -Fq "$ROOT/qemu/lib/$so_base" <<<"$server_ldd" || \
+      die "virgl_render_server resolved $so_base outside bundle qemu/lib:\n$server_ldd"
+  fi
+done
+shopt -u nullglob
 
 qemu_ldd="$(env -u LD_LIBRARY_PATH ldd "$ROOT/qemu/bin/qemu-system-x86_64")"
 grep -Eq "libvirglrenderer\.so[^[:space:]]*[[:space:]]+=>[[:space:]]+${ROOT}/qemu/lib/libvirglrenderer\.so" <<<"$qemu_ldd" || \
