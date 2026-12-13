@@ -30,8 +30,11 @@
 //! `reims-vgpu.graphics-refresh` runs at the display's refresh rate (`Shared::refresh_period_ns`:
 //! its screen's, [`Screen::mode`], or the lower one the guest set where it took
 //! `RGFX_FEATURE_EXT_DISPLAY_RATE` and the display offers it): at each
-//! refresh it has the screen show the scanout again while the guest has one
-//! ([`Screen::present`]), sends `VBLANK` while the guest has it on, stamped with the refresh's
+//! refresh it has the screen show the scanout again ([`Screen::present`]) where the guest has
+//! one, the screen shows it ([`Screen::shows_scanout`]) and the host's dirty log of its pages says
+//! the guest wrote it since the refresh before ([`Host::scanout_written`], a watch the refreshes
+//! keep only while the screen shows the scanout), sends `VBLANK` while the guest has it on,
+//! whatever the log said, stamped with the refresh's
 //! time on its grid (`RefreshGrid`) as a panel's hardware stamps its vblank (dropping one the
 //! completion ring has no room for), sends
 //! `DISPLAY_CHANGED` once the display's modes are not those the guest was last told (its size,
@@ -258,7 +261,7 @@ use crate::device::gate::{Gate, Look, Offer, Waited};
 use crate::device::lanes::{Hand, Key, Lanes};
 use crate::display::cursor_color::CursorColor;
 use crate::display::{
-    CursorImage, Mode, Scanout, ScanoutRoom, Screen, fixed_rate_mode, offered_modes_in,
+    CursorImage, Mode, Scanout, ScanoutRoom, Screen, fixed_rate_mode, offered_modes_shaped_in,
 };
 use crate::ops::RgfxCommandBuffer;
 use crate::region::Region;
@@ -913,6 +916,23 @@ pub trait Host: Send + Sync + 'static {
     /// default does nothing.
     fn refreshed(&self, display: u32) {
         let _ = display;
+    }
+
+    /// Whether the guest may have written any of the `span.1` bytes at region offset `span.0`
+    /// (display `display`'s scanout: in BAR 2, or in BAR 5 from [`RGFX_SCANOUTS_OFFSET`]) since
+    /// the display's last ask, from the host's dirty log of those pages: the device shows the
+    /// scanout again at a refresh only where this answers true. The first ask of a watch starts
+    /// the host's log and answers true, as does an ask the host cannot tell (a hypervisor with no
+    /// dirty tracking): an answer of false is a log that saw no write. `None` ends the display's
+    /// watch: the device asks it once its screen stops showing the scanout
+    /// ([`Screen::shows_scanout`]: a presented surface shows, or the panel is off) or the guest
+    /// blanks it, and the host stops its log there, so a desktop pays for none. The device asks
+    /// again, starting a new watch, once the screen shows the scanout again. On the display's
+    /// refresh thread, with no lock of the device's held; it must not block. The default answers
+    /// true and keeps no log: every refresh shows the scanout again.
+    fn scanout_written(&self, display: u32, span: Option<(u64, u64)>) -> bool {
+        let _ = (display, span);
+        true
     }
 
     /// Shows the IOSurface of global ID `iosurface_id` on display `display` (one the guest sees,
@@ -2015,6 +2035,9 @@ pub(crate) struct Display {
     /// notified under `state`'s lock, or after taking and dropping it, once what ends the wait
     /// is stored.
     woken: Condvar,
+    /// Its watch of the scanout's pages with the host ([`Host::scanout_written`]), which its
+    /// refreshes keep; locked for no call of the host's.
+    watch: Mutex<ScanoutWatch>,
     /// Its refresh thread's wakes, from a sleep or its wait while unplugged.
     #[cfg(test)]
     pub(crate) wakes: AtomicU64,
@@ -2047,6 +2070,19 @@ impl Drop for OwedPresent {
     }
 }
 
+/// A display's watch of its scanout's pages ([`Host::scanout_written`]): from the first refresh
+/// that asks the host whether the guest wrote the scanout to the refresh that ends it, which finds
+/// its screen showing no scanout ([`Screen::shows_scanout`]) or the guest's scanout blanked.
+#[derive(Debug, Default)]
+struct ScanoutWatch {
+    /// The refresh time it began at, on the monotonic clock; `None` while no watch runs.
+    since_ns: Option<u64>,
+    /// The refreshes that asked the host in it.
+    asked: u64,
+    /// Those the host answered that the guest wrote the scanout, each of which showed it again.
+    written: u64,
+}
+
 /// A display, as the guest has set it, and what the device has told it.
 #[derive(Debug, Default)]
 pub(crate) struct DisplayState {
@@ -2056,7 +2092,8 @@ pub(crate) struct DisplayState {
     pub(crate) vblank: bool,
     /// The panel is off (`SET_DISPLAY_POWER`): the screen shows black.
     pub(crate) asleep: bool,
-    /// Refreshes since the last reset.
+    /// The ticks of its refresh grid since the last reset, as its refreshes counted them
+    /// ([`Shared::refresh_ticks`]): `VBLANK`'s count.
     refreshes: u64,
     /// The modes the guest was last told, in a `DISPLAYS` or a `DISPLAY_CHANGED`'s wake.
     pub(crate) told: Option<Vec<Mode>>,
@@ -2162,6 +2199,7 @@ impl Device {
                 connected: AtomicBool::new(mask & (1 << i) != 0),
                 owed: Arc::default(),
                 woken: Condvar::new(),
+                watch: Mutex::new(ScanoutWatch::default()),
                 #[cfg(test)]
                 wakes: AtomicU64::new(0),
                 #[cfg(test)]
@@ -3448,12 +3486,22 @@ impl Shared {
                 let mut queues = self.queues.lock();
                 queues.by_obj.insert(q.obj_id, Arc::clone(&queue));
                 queues.by_ring.insert(q.submit_offset, Arc::clone(&queue));
+                queues.serving.push(Arc::clone(&queue));
             }
             let service = Arc::clone(&queue);
-            std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
-                .spawn(move || me.queue_service_restored(&service))
-                .map_err(|_| "failed to spawn restored queue thread")?;
+                .spawn(move || {
+                    crate::threads::started();
+                    me.queue_service_restored(&service);
+                })
+                .is_err()
+            {
+                let mut queues = self.queues.lock();
+                queues.remove(&queue);
+                queues.serving.retain(|q| !Arc::ptr_eq(q, &queue));
+                return Err("failed to spawn restored queue thread");
+            }
             self.route(&queue);
             self.host.queue_made(&self.queue_poster(&queue));
         }
@@ -4178,11 +4226,12 @@ impl Shared {
             .unwrap_or(0);
         let room = self.room(id as u32);
         let told = self.driver_took(RGFX_FEATURE_DISPLAY_SCALE);
+        let step = screen.shape_step();
         if !self.driver_took_ext(RGFX_FEATURE_EXT_DISPLAY_RATE) {
-            return offered_modes_in(screen.mode(), &[], room, told);
+            return offered_modes_shaped_in(screen.mode(), &[], room, told, step);
         }
         let Some(fixed) = screen.fixed_rate() else {
-            return offered_modes_in(screen.mode(), &screen.rates(), room, told);
+            return offered_modes_shaped_in(screen.mode(), &screen.rates(), room, told, step);
         };
         let (mode, lowered) = fixed_rate_mode(screen.mode(), fixed);
         let to = if lowered { mode.refresh_mhz } else { 0 };
@@ -4195,7 +4244,7 @@ impl Shared {
                 hz(mode.refresh_mhz)
             );
         }
-        offered_modes_in(mode, &[], room, told)
+        offered_modes_shaped_in(mode, &[], room, told, step)
     }
 
     /// The time between `display`'s refreshes, in nanoseconds: the period of the rate the guest
@@ -5598,17 +5647,27 @@ impl Shared {
         let poster = self.queue_poster(queue);
         self.queue_loop(queue, &poster);
         self.close_handed(queue);
-        if !self.ending() && self.epoch.load(Ordering::Acquire) == queue.epoch {
-            let destroy = RgfxObjectDestroy {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_OBJECT_DESTROY,
-                    size: size_of::<RgfxObjectDestroy>() as u32,
-                    seqno: 0,
-                },
-                obj_id: queue.obj_id,
-            };
-            self.host.stage3_message(&poster, destroy.as_bytes());
+        {
+            let context_closed = queue.context_closed.lock();
+            if !*context_closed
+                && !self.ending()
+                && self.epoch.load(Ordering::Acquire) == queue.epoch
+            {
+                let destroy = RgfxObjectDestroy {
+                    header: RgfxMsgHeader {
+                        r#type: RGFX_CMD_OBJECT_DESTROY,
+                        size: size_of::<RgfxObjectDestroy>() as u32,
+                        seqno: 0,
+                    },
+                    obj_id: queue.obj_id,
+                };
+                self.host.stage3_message(&poster, destroy.as_bytes());
+            }
         }
+        self.queues
+            .lock()
+            .serving
+            .retain(|q| !Arc::ptr_eq(q, queue));
     }
 
     /// A queue's service thread (the module doc): it takes the queue's submission ring with the
@@ -6242,33 +6301,70 @@ impl Shared {
         let Some(shown) = self.displays.get(display as usize) else {
             return;
         };
+        self.refresh_loop(display, shown);
+        // The host ends its watches as it releases the device: the watch's line alone is owed.
+        self.end_watch(display, shown, now_ns(), "the device ended", false);
+    }
+
+    /// [`Self::refresh_thread`]'s refreshes of display `display` (`shown`), until the device
+    /// ends.
+    fn refresh_loop(&self, display: u32, shown: &Display) {
         let mut grid = RefreshGrid::new(now_ns());
-        let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
         while !self.ending() {
             if self.wait_unplugged(display, shown) {
                 grid = RefreshGrid::new(now_ns());
                 continue;
             }
             let now = now_ns();
-            let tick = grid.next(self.refresh_period_ns(shown), now);
-            let mut left = tick.saturating_sub(now);
-            while left > part {
-                std::thread::sleep(REFRESH_SLEEP_PART);
-                shown.woke();
-                if self.ending() {
-                    return;
-                }
-                left = tick.saturating_sub(now_ns());
-            }
-            if left > 0 {
-                std::thread::sleep(Duration::from_nanos(left));
-                shown.woke();
-            }
-            if self.ending() {
+            let period = self.refresh_period_ns(shown);
+            let wait = |tick| self.sleep_to_tick(shown, now, tick);
+            if !self.refresh_on_grid(display, &mut grid, period, now, wait) {
                 break;
             }
-            self.refresh(display, tick);
         }
+    }
+
+    /// One step of display `display`'s refresh thread on its grid (`grid`), asked at `now` on the
+    /// monotonic clock at the display's period `period`: the grid's next tick
+    /// ([`RefreshGrid::advance`]), `wait` until it (the thread's sleep, [`Self::sleep_to_tick`],
+    /// which says whether the device goes on), then the display's refresh at that tick, its count
+    /// moved on by every tick of the grid since its last refresh ([`Self::refresh_ticks`]).
+    /// Whether it refreshed.
+    fn refresh_on_grid(
+        &self,
+        display: u32,
+        grid: &mut RefreshGrid,
+        period: u64,
+        now: u64,
+        wait: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let (tick, ticks) = grid.advance(period, now);
+        if !wait(tick) {
+            return false;
+        }
+        self.refresh_ticks(display, tick, ticks);
+        true
+    }
+
+    /// Sleeps display `shown`'s refresh thread from `now` to `tick` on the monotonic clock, in
+    /// parts of [`REFRESH_SLEEP_PART`] at most, so that it sees the device's end within one:
+    /// whether the device goes on.
+    fn sleep_to_tick(&self, shown: &Display, now: u64, tick: u64) -> bool {
+        let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
+        let mut left = tick.saturating_sub(now);
+        while left > part {
+            std::thread::sleep(REFRESH_SLEEP_PART);
+            shown.woke();
+            if self.ending() {
+                return false;
+            }
+            left = tick.saturating_sub(now_ns());
+        }
+        if left > 0 {
+            std::thread::sleep(Duration::from_nanos(left));
+            shown.woke();
+        }
+        !self.ending()
     }
 
     /// Waits, with no timer, while display `id` (`display`) is unplugged and owes nothing a
@@ -6300,11 +6396,73 @@ impl Shared {
         waited
     }
 
-    /// One refresh of display `id`, at `now` on the monotonic clock. Its events go to a guest
-    /// that sees it ([`Self::displays_seen`]) alone: a guest that did not take
-    /// [`RGFX_FEATURE_MULTI_DISPLAY`] gets none of a display but 0's. A display unplugged raises
-    /// no `VBLANK`, as a panel that is not there has no vblank, whatever `SET_VBLANK` set.
+    /// Whether display `id`'s (`display`'s) refresh at `now` shows its scanout again
+    /// ([`Screen::present`]): where the guest has a scanout, the screen shows it
+    /// ([`Screen::shows_scanout`]), and the host's dirty log says the guest wrote it since the
+    /// display's last ask ([`Host::scanout_written`]), which starts the display's watch where none
+    /// runs. A refresh that finds no scanout, or a screen that shows none, ends the watch, telling
+    /// the host, so that its log stops ([`Self::end_watch`]). Called with no lock held.
+    fn scanout_written(
+        &self,
+        id: u32,
+        display: &Display,
+        scanout: Option<Scanout>,
+        now: u64,
+    ) -> bool {
+        let Some(scanout) = scanout else {
+            self.end_watch(id, display, now, "the guest set no scanout", true);
+            return false;
+        };
+        if !display.screen.shows_scanout() {
+            self.end_watch(id, display, now, "the screen shows no scanout", true);
+            return false;
+        }
+        display.watch.lock().since_ns.get_or_insert(now);
+        let span = (scanout.offset, scanout.span());
+        let written = self.host.scanout_written(id, Some(span));
+        let mut watch = display.watch.lock();
+        watch.asked = watch.asked.saturating_add(1);
+        watch.written = watch.written.saturating_add(u64::from(written));
+        written
+    }
+
+    /// Ends display `id`'s (`display`'s) watch of its scanout's pages, at `now` on the monotonic
+    /// clock, where one runs: it tells the host where `tell` ([`Host::scanout_written`] with
+    /// `None`), whose log stops there, and logs how long the watch ran and what its asks found,
+    /// for `why`. Nothing where no watch runs. Called with no lock held.
+    fn end_watch(&self, id: u32, display: &Display, now: u64, why: &str, tell: bool) {
+        let watch = std::mem::take(&mut *display.watch.lock());
+        let Some(since_ns) = watch.since_ns else {
+            return;
+        };
+        if tell {
+            self.host.scanout_written(id, None);
+        }
+        log::info!(
+            target: "reims_vgpu_graphics",
+            "display {id}: the watch of the scanout's pages ended after {:.3} s ({why}): {} \
+             refreshes asked the host's dirty log, {} found the scanout written and showed it",
+            now.saturating_sub(since_ns) as f64 / 1e9,
+            watch.asked,
+            watch.written,
+        );
+    }
+
+    /// One refresh of display `id`, one tick of its grid after its last ([`Self::refresh_ticks`]).
+    #[cfg(test)]
     pub(crate) fn refresh(&self, id: u32, now: u64) {
+        self.refresh_ticks(id, now, 1);
+    }
+
+    /// One refresh of display `id`, at `now` on the monotonic clock, `ticks` ticks of its grid
+    /// after its last refresh, at least one ([`RefreshGrid::advance`]). Its count moves on by each
+    /// tick, as a panel's vblank counter does over vblanks whose interrupt was missed, so the
+    /// guest's period (the stamps' gap over the counts' gap, the kext's `RgfxVblankClock`) stays
+    /// the mode's period. Its events go to a guest that sees it ([`Self::displays_seen`]) alone: a
+    /// guest that did not take [`RGFX_FEATURE_MULTI_DISPLAY`] gets none of a display but 0's. A
+    /// display unplugged raises no `VBLANK`, as a panel that is not there has no vblank, whatever
+    /// `SET_VBLANK` set.
+    pub(crate) fn refresh_ticks(&self, id: u32, now: u64, ticks: u64) {
         if self.quiesced.load(Ordering::Acquire) {
             return;
         }
@@ -6321,7 +6479,7 @@ impl Shared {
         let connected = &display.connected;
         let (scanout, vblank, changed) = {
             let mut display = display.state.lock();
-            display.refreshes = display.refreshes.wrapping_add(1);
+            display.refreshes = display.refreshes.wrapping_add(ticks);
             if display.told.as_ref().is_some_and(|told| *told != modes) {
                 display.told = Some(modes);
                 display.changed = true;
@@ -6333,7 +6491,7 @@ impl Shared {
                 display.changed && seen,
             )
         };
-        if scanout.is_some() {
+        if self.scanout_written(id, display, scanout, now) {
             display.screen.present();
         }
         if let Some(count) = vblank {
@@ -6425,14 +6583,19 @@ impl RefreshGrid {
     }
 
     /// The next tick's time, `period` after the last, or the grid's last tick not after `now`
-    /// where that one is past.
-    pub(crate) fn next(&mut self, period: u64, now: u64) -> u64 {
+    /// where that one is past; and how many ticks of the grid that is past the last one: 1, or
+    /// more where the thread was held over a period and the grid skipped ticks. A panel's vblank
+    /// counter counts each of those, refreshed or not.
+    pub(crate) fn advance(&mut self, period: u64, now: u64) -> (u64, u64) {
         let mut tick = self.last.saturating_add(period);
+        let mut ticks = 1;
         if tick <= now && period > 0 {
-            tick += (now - tick) / period * period;
+            let skipped = (now - tick) / period;
+            tick += skipped * period;
+            ticks += skipped;
         }
         self.last = tick;
-        tick
+        (tick, ticks)
     }
 }
 

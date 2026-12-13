@@ -24,7 +24,14 @@
 //!   for the device ([`RtDevice::loss`]); every other command buffer rt ends at the loss or after
 //!   (in flight after it, held, not yet submitted or committed later) is a victim, so where none
 //!   was in flight every one is. A command buffer rt ended without running (its device quiesced,
-//!   its queue abandoned) is `Internal` (1) too. Each command buffer's answer is made as it
+//!   its queue abandoned) is `Internal` (1) too. One rt failed for a command that used a texture
+//!   of `Memoryless` storage as Metal fails it (rt's `InvalidResource`: a blit that reads or
+//!   writes one, mipmaps of one past its first level, a draw or a dispatch whose function uses a
+//!   texture slot that holds one, a `useResource:` of one, a pass that resolves into one) is
+//!   `InvalidResource` (9), as Metal's is (metal2vulkan's probes `memoryless_uses.m` and
+//!   `memoryless_bind.m`, an M3 Max under macOS 27.0.1). One rt ended because the submission of
+//!   a part of it ran out of memory twice, its device kept (rt's `OutOfMemory`), is
+//!   `OutOfMemory` (8), the code Metal names for it. Each command buffer's answer is made as it
 //!   completes, by a completed handler its commit adds ahead of core's ([`Failure`]), and kept:
 //!   its handlers and `error` read the same one.
 //! - **A lost device's line.** rt writes nothing at a loss, and nothing makes the device again:
@@ -75,11 +82,15 @@
 //! - **Copies of host pages** (`super::copied`): its encoders note each copy they set or declare
 //!   an object over, as Metal makes resident only those, and its commit adds its process's
 //!   escaped copies, which the caller names before any encoder (`reaches_escaped`) and its parts
-//!   take from it, and declares each escaped one to rt as a use that can write it, in an encoder
-//!   of rt's of its own with no dispatch, since no binding names it (`super::copied`'s docs,
-//!   "Declared to rt"); its commit copies the CPU's writes into those before rt is handed the
-//!   command buffer, and where a use of one can write it its first completed handler merges the
-//!   GPU's writes back into their pages, before core's completion-seen handlers.
+//!   take from it, when its commands may reach unbound memory (`rt::CommandBuffer::reads_unbound`
+//!   or `writes_unbound`), declaring each escaped one to rt (`declare_read_block` when only
+//!   `reads_unbound` holds, or `use_heap` in an encoder of rt's of its own with no dispatch when
+//!   `writes_unbound` holds; `super::copied`'s docs, "Declared to rt"); before copying in,
+//!   `refine_writes` demotes copies whose block `rt.wrote_block` proves no command wrote to
+//!   read-only when `!writes_unbound`. Its commit copies the CPU's writes into those before rt is
+//!   handed the command buffer, and where a use of one can still write it its first completed
+//!   handler merges the GPU's writes back into their pages, before core's completion-seen
+//!   handlers.
 //! - **Handed on** ([`hand_on`]): the completed handlers of a command buffer whose first merges a
 //!   copy back do not run on rt's completion thread, which retires every queue's work and would
 //!   wait for the merge, but on the platform's queue of handlers handed on
@@ -193,6 +204,9 @@ const IN_FLIGHT_NAMED: usize = 8;
 
 /// `MTLCommandBufferErrorOutOfMemory`.
 const ERROR_OUT_OF_MEMORY: i64 = 8;
+
+/// `MTLCommandBufferErrorInvalidResource`.
+const ERROR_INVALID_RESOURCE: i64 = 9;
 
 /// A handler as rt runs it.
 type Handler = Box<dyn FnOnce(&rt::CommandBuffer) + Send>;
@@ -530,8 +544,8 @@ pub struct RtCommandBuffer {
     kept: Kept,
     /// Its error as Metal's, made as it completes ([`Failure`]).
     failure: Arc<Failure>,
-    /// Its process's escaped copies (`super::copied`), which each of its commits syncs, as do
-    /// its parts', where the caller named them (`reaches_escaped`).
+    /// Its process's escaped copies (`super::copied`), which each of its commits (and its parts')
+    /// that may reach unbound memory syncs, where the caller named them (`reaches_escaped`).
     escapes: OnceLock<EscapedCopies>,
     /// Whether its completed handlers, handed on, have run ([`hand_on`]).
     handed: Arc<Handed>,
@@ -1039,7 +1053,7 @@ impl Kept {
             Use::Blitted => false,
             Use::Rendered | Use::BlittedInto => true,
         };
-        self.4.add(texture.copied(), writes);
+        self.4.texture(texture, writes);
     }
 
     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
@@ -1185,7 +1199,9 @@ fn status(status: rt::CommandBufferStatus) -> CommandBufferStatus {
 }
 
 /// rt's error as Metal's `NSError` (the module's docs): `Timeout` for the first command buffer
-/// lost in flight on the device whose loss is `loss`, `Internal` for any other; a command buffer
+/// lost in flight on the device whose loss is `loss`, `InvalidResource` for one a command failed
+/// that used a texture of `Memoryless` storage, `OutOfMemory` for one rt ended because its
+/// submission ran out of memory, its device kept, `Internal` for any other; a command buffer
 /// that fails with its device lost tells `loss`, with rt's cause, which `cause` reads
 /// ([`DeviceLoss::lost`]), and one lost in flight the guest's names for its work, `work`, where
 /// its caller named them, or its number on the device's list of command buffers in flight,
@@ -1209,6 +1225,8 @@ fn ns_error(
         {
             ERROR_TIMEOUT
         }
+        rt::CommandBufferError::InvalidResource => ERROR_INVALID_RESOURCE,
+        rt::CommandBufferError::OutOfMemory => ERROR_OUT_OF_MEMORY,
         _ => ERROR_INTERNAL,
     };
     NsErrorText {
@@ -1296,16 +1314,17 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         recorded_answer
     }
 
-    /// Hands rt the held handlers (the module's docs), then commits, its process's escaped copies
-    /// declared to rt first, the copies of host pages it used and those escaped ones copied in
-    /// and, those a use of which can write them, merged back first of the completed handlers
-    /// (`super::copied`), which are then handed on ([`hand_on`]), then the bytes of the tiled
-    /// textures it used taken (`super::tiled`). A second commit is Metal's refusal, counted; a
-    /// commit rt refuses is counted, and its handlers never run, as is one whose escaped copies'
-    /// declaration rt refuses. In a process that records, the recorder writes the memory it reaches
-    /// that changed before rt has it ([`crate::recorder::before_commit`]), and takes what its GPU
-    /// work wrote after the merge of the host pages it copied, before core's handlers can tell
-    /// the guest ([`crate::recorder::completion_seen`]).
+    /// Hands rt the held handlers (the module's docs), then commits, declaring its process's
+    /// escaped copies to rt first when its commands may reach unbound memory, refining writes
+    /// against `rt.wrote_block`, copying in the copies of host pages it used and any synced
+    /// escaped ones, and merging back those a use of which can write them first of the completed
+    /// handlers (`super::copied`), which are then handed on ([`hand_on`]), then the bytes of the
+    /// tiled textures it used taken (`super::tiled`). A second commit is Metal's refusal, counted;
+    /// a commit rt refuses is counted, and its handlers never run, as is one whose escaped copies'
+    /// declaration rt refuses. In a process that records, the recorder writes the memory it
+    /// reaches that changed before rt has it ([`crate::recorder::before_commit`]), and takes what
+    /// its GPU work wrote after the merge of the host pages it copied, before core's handlers can
+    /// tell the guest ([`crate::recorder::completion_seen`]).
     fn commit(&self, on: OnFault) -> RaiseResult<()> {
         let recorded_call = crate::recorder::rec_call!("commit", self);
         let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
@@ -1356,11 +1375,16 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                     failure.completed(made.error());
                 }),
             );
+            let (reads_unbound, writes_unbound) =
+                (self.rt.reads_unbound(), self.rt.writes_unbound());
             let escaped = match self.escapes.get() {
-                Some(escapes) => self.kept.copies().escaped(escapes),
-                None => Vec::new(),
+                Some(escapes) if reads_unbound || writes_unbound => {
+                    self.kept.copies().escaped(escapes, writes_unbound)
+                }
+                _ => Vec::new(),
             };
-            let copies = self.kept.copies().take();
+            let mut copies = self.kept.copies().take();
+            super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
             let merges = super::copied::writes(&copies);
             let flights = Arc::clone(&self.failure.loss.flights);
             if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
@@ -1393,7 +1417,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                     card.clone(),
                     settles,
                 ))?;
-                super::copied::declare(&self.rt, &escaped)?;
+                super::copied::declare(&self.rt, &escaped, writes_unbound)?;
                 super::copied::copy_in(&copies);
                 self.kept.takes().take(&self.device);
                 // Not complete until its first completed handler runs, which a refusal never runs.
@@ -1804,8 +1828,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         crate::recorder::rec_done!(recorded_call, ());
     }
 
-    /// Keeps `escapes`, its process's escaped copies, which each of its commits syncs, and each
-    /// part's cut from it (`super::copied`, the module's docs); the first named alone is kept.
+    /// Keeps `escapes`, its process's escaped copies, which each commit of it or of a part cut
+    /// from it syncs when its commands may reach unbound memory (`super::copied`, the module's
+    /// docs); the first named alone is kept.
     fn reaches_escaped(&self, escapes: &EscapedCopies) {
         let _ = self.escapes.set(escapes.clone());
     }
@@ -1840,11 +1865,13 @@ mod tests {
     /// rt's errors are Metal's, in Metal's command buffer domain, as Metal answers its GPU's
     /// recovery: of a lost device's work, the first command buffer lost in flight the hang,
     /// `Timeout` (2), once for the device, and every other its victim, `Internal` (1), as is a
-    /// command buffer ended unrun; each command buffer keeps the answer of its first read. rt's
-    /// statuses are Metal's values.
+    /// command buffer ended unrun; one a command failed that used a memoryless texture
+    /// `InvalidResource` (9), and one rt ended because its submission ran out of memory
+    /// `OutOfMemory` (8), neither of which takes anything of the device's hang; each command
+    /// buffer keeps the answer of its first read. rt's statuses are Metal's values.
     #[test]
     fn rt_s_errors_and_statuses_are_metal_s() {
-        use rt::CommandBufferError::{DeviceLost, NotRun};
+        use rt::CommandBufferError::{DeviceLost, InvalidResource, NotRun, OutOfMemory};
         let codes = |errors: &[rt::CommandBufferError]| {
             let loss = DeviceLoss::new("a GPU".to_owned());
             (errors.iter())
@@ -1858,6 +1885,9 @@ mod tests {
         assert_eq!(codes(&[in_flight, in_flight, held]), [2, 1, 1]);
         assert_eq!(codes(&[held, NotRun, in_flight, in_flight]), [1, 1, 2, 1]);
         assert_eq!(codes(&[NotRun, held]), [1, 1]);
+        let codes_of_invalid = codes(&[InvalidResource, in_flight, InvalidResource, in_flight]);
+        assert_eq!(codes_of_invalid, [9, 2, 9, 1]);
+        assert_eq!(codes(&[OutOfMemory, in_flight, OutOfMemory]), [8, 2, 8]);
         // A command buffer keeps its answer; the device's next one lost in flight is a victim.
         let loss = Arc::new(DeviceLoss::new("a GPU".to_owned()));
         let failure = |loss: &Arc<DeviceLoss>| Failure {
@@ -2119,6 +2149,76 @@ mod tests {
         assert_eq!((told.0, answered(told.1)), failed);
         let lines = said_lost(reported);
         assert_eq!(lines.len(), 1, "{lines:?}");
+    }
+
+    /// On the GPU the test holds, a command buffer whose blit reads a texture of `Memoryless`
+    /// storage, which rt fails as Metal fails it (rt's `CommandBufferError::InvalidResource`),
+    /// ends with Metal's `MTLCommandBufferErrorInvalidResource` (9), its status an error, as its
+    /// completed handler is told. The blit's encode answers as recorded, as Metal's call takes it,
+    /// and no refusal is counted.
+    #[test]
+    fn a_memoryless_texture_s_blit_fails_its_command_buffer_as_invalid_resource_on_vulkan() {
+        use crate::core::platform::types::{MtlOrigin, MtlSize};
+        use crate::core::platform::values::TextureDesc;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let desc = TextureDesc {
+            pixel_format: 70,
+            width: 4,
+            height: 4,
+            usage: 0x4,
+            // MTLResourceStorageModeMemoryless.
+            resource_options: Some(0x30),
+            ..TextureDesc::default()
+        };
+        let made = device.new_texture(on, &platform.texture_descriptor(&desc));
+        let memoryless = made.expect("never a raise").expect("a memoryless texture");
+        let out = device.new_buffer_of_length(on, 64, 0);
+        let out = out.expect("never a raise").expect("a buffer");
+        let refusals = RtRefusal::ALL.map(|kind| counted(kind.code()));
+        let made = queue.command_buffer(on).expect("never a raise");
+        let made = made.expect("a command buffer");
+        let told = Arc::new(Mutex::new(None));
+        let tell = Arc::clone(&told);
+        let see: CompletedHandler = Box::new(move |info: CompletedInfo| {
+            *tell.lock() = Some((info.status, info.error));
+        });
+        assert_eq!(made.add_completed_handler(on, see), Ok(()));
+        let blit = made.blit_encoder(on).expect("never a raise");
+        let blit = blit.expect("a blit encoder");
+        let copy = BlitCmd::CopyTextureToBuffer {
+            source_texture: &memoryless,
+            source_slice: 0,
+            source_level: 0,
+            source_origin: MtlOrigin::default(),
+            source_size: MtlSize::new(4, 4, 1),
+            destination_buffer: &out,
+            destination_offset: 0,
+            destination_bytes_per_row: 16,
+            destination_bytes_per_image: 64,
+        };
+        assert_eq!(
+            blit.encode(on, copy),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(
+            blit.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(made.commit(on), Ok(()));
+        assert_eq!(made.wait_until_completed(on), Ok(()));
+        let answered = |e: Option<NsErrorText>| e.map(|e| (e.domain, e.code));
+        let failed = (
+            CommandBufferStatus::ERROR,
+            Some((ERROR_DOMAIN.to_owned(), ERROR_INVALID_RESOURCE)),
+        );
+        assert_eq!((made.status(), answered(made.error())), failed);
+        let told = told.lock().take().expect("the completed handler ran");
+        assert_eq!((told.0, answered(told.1)), failed);
+        assert_eq!(RtRefusal::ALL.map(|kind| counted(kind.code())), refusals);
     }
 
     /// On the GPU the test holds, the device's settle waits for a command buffer committed before

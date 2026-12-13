@@ -106,9 +106,11 @@ pub trait ApiPlatform: Platform {
     const PLACED_SHAPE_IMAGES: bool = false;
 
     /// Whether the platform keeps a pinned buffer's or heap's GPU address only inside a block it
-    /// knows, and places it at an address of its own elsewhere (metal2vulkan-runtime's): a graphics
-    /// device on it counts each pin not kept by the kind of object
-    /// (`graphics::decode::unkept`). False by default: the platform keeps every pin.
+    /// knows that the make names (a Private block of the sender's, `BufferDesc::pin_block`, or the
+    /// block whose mapping holds a no-copy buffer's bytes), and places it at an address of its own
+    /// elsewhere (metal2vulkan-runtime's): a graphics device on it counts each pin not kept by the
+    /// kind of object (`graphics::decode::unkept`). False by default: the platform keeps every
+    /// pin.
     const PINS_IN_BLOCKS: bool = false;
 
     /// Whether a graphics device on the platform stages its IOSurface device caches' copies
@@ -130,6 +132,17 @@ pub trait ApiPlatform: Platform {
     /// The Metal device a config names: `None` is the system's default device, `Some(id)` the
     /// device whose registry ID is `id`. `None` when there is no such device.
     fn metal_device(&self, registry_id: Option<u64>) -> Option<Self::Device>;
+
+    /// The most bytes of the host's memory the platform's device may hold for the guest at once,
+    /// `bytes` (`None`: no limit), told before the graphics device asks for its device
+    /// ([`Self::metal_device`]): the guest's RAM (`graphics::GraphicsDevice::with_platform`), as a
+    /// Mac's GPU holds what it keeps outside its own memory in the Mac's RAM. A platform whose
+    /// device holds host memory for the guest past its own memory (metal2vulkan-runtime's: the
+    /// Shared pool's allocations and Private memory that spilled out of the GPU's) refuses an
+    /// allocation that would take it past them, as one for memory. Nothing by default.
+    fn limit_host_memory(&self, bytes: Option<u64>) {
+        let _ = bytes;
+    }
 
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
     /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
@@ -403,6 +416,20 @@ mod fake {
     thread_local! {
         /// Each test thread's process.
         static PLATFORM: Arc<FakePlatform> = Arc::new(FakePlatform::new());
+        /// What a fake process on this thread was told of the host memory its device may hold
+        /// ([`ApiPlatform::limit_host_memory`]), in order, each with whether a device had been
+        /// asked for on the thread before it (`fake_host_memory_limits`, in tests).
+        static HOST_MEMORY_LIMITS: std::cell::RefCell<Vec<(Option<u64>, bool)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether a fake process was asked for a device on this thread.
+        static DEVICE_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// What fake processes on this thread were told of the host memory their device may hold,
+    /// in order, each with whether a device had been asked for on the thread before it.
+    #[cfg(test)]
+    pub(crate) fn fake_host_memory_limits() -> Vec<(Option<u64>, bool)> {
+        HOST_MEMORY_LIMITS.with(|told| told.borrow().clone())
     }
 
     /// The fake processes that import their pages blocks' views as blocks they know, each with
@@ -440,10 +467,19 @@ mod fake {
         }
 
         fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
+            DEVICE_ASKED.with(|asked| asked.set(true));
             match registry_id {
                 None => Some(self.device()),
                 Some(id) => (id == FAKE_REGISTRY_ID).then(|| self.device()),
             }
+        }
+
+        /// Recorded, with whether a device was asked for on the thread before it
+        /// (`fake_host_memory_limits`, in tests); the fake's device holds no host memory of the
+        /// guest's past its own.
+        fn limit_host_memory(&self, bytes: Option<u64>) {
+            let asked = DEVICE_ASKED.with(std::cell::Cell::get);
+            HOST_MEMORY_LIMITS.with(|told| told.borrow_mut().push((bytes, asked)));
         }
 
         fn read_pixels(
@@ -457,7 +493,7 @@ mod fake {
     }
 }
 #[cfg(test)]
-pub(crate) use fake::fake_view_imports;
+pub(crate) use fake::{fake_host_memory_limits, fake_view_imports};
 
 #[cfg(test)]
 mod tests {

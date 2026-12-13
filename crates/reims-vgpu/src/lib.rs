@@ -48,7 +48,7 @@ pub use error::Error;
 pub use graphics::{
     GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GraphicsRaiseFn, GraphicsRouteDoorbellFn,
     GraphicsRouteDoorbellPageFn, GraphicsVideo, GraphicsVideoSession, GuestArch, LET_GO_BOUND,
-    PlanePages, VideoDecode, VideoPlane,
+    PlanePages, ScanoutWrittenFn, VideoDecode, VideoPlane,
 };
 pub use memory::{HostFile, MemoryFile, MemoryMap};
 pub use platform::ApiPlatform;
@@ -58,6 +58,9 @@ pub use reims_vgpu_vulkan::RtPlatform;
 
 /// The platform every handle is made on: `RtPlatform`, over metal2vulkan-runtime.
 pub type DefaultPlatform = RtPlatform;
+/// The shape a display's window keeps (`WindowConfig::shape`), why a ratio is none, and the
+/// most pixels its step may be either way.
+pub use reims_vgpu_window::geometry::{SHAPE_STEP_MAX, Shape, ShapeRefused};
 pub use reims_vgpu_window::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
     MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,

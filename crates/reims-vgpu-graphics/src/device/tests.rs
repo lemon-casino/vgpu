@@ -67,6 +67,8 @@ struct TestScreen {
     told: Arc<Mutex<Vec<Told>>>,
     /// Its display's refresh thread has read its mode, and so paced its next refresh by it.
     paced: Arc<AtomicBool>,
+    /// It shows the scanout (`Screen::shows_scanout`), which the test sets: true at first.
+    shows: Arc<AtomicBool>,
 }
 
 impl Screen for TestScreen {
@@ -85,6 +87,9 @@ impl Screen for TestScreen {
     }
     fn scanout(&self, scanout: Option<Scanout>) {
         self.told.lock().push(Told::Scanout(scanout));
+    }
+    fn shows_scanout(&self) -> bool {
+        self.shows.load(Ordering::SeqCst)
     }
     fn present(&self) {
         self.told.lock().push(Told::Present);
@@ -117,8 +122,22 @@ enum Seen {
     },
 }
 
-/// A host that counts its interrupts and records the presents and refreshes it is told of, and
-/// what the device told it of the control completion ring.
+/// What a [`TestHost`] was asked of the scanout's pages (`Host::scanout_written`), and, where it
+/// keeps a dirty log, whether the guest wrote them since the last ask, as the test sets it.
+#[derive(Debug, Default)]
+struct ScanoutLog {
+    /// The host keeps a log. One that keeps none answers every ask that the guest wrote the
+    /// scanout, as a host with no log does.
+    kept: bool,
+    /// The guest wrote the scanout since the last ask: the next ask of a span answers so, and
+    /// clears it.
+    written: bool,
+    /// The asks, in order: the display, and the span asked, or `None` for a watch's end.
+    asks: Vec<(u32, Option<(u64, u64)>)>,
+}
+
+/// A host that counts its interrupts and records the presents and refreshes it is told of, what
+/// the device told it of the control completion ring, and what it was asked of the scanout.
 struct TestHost {
     interrupts: Arc<AtomicU32>,
     presented: Presented,
@@ -126,6 +145,7 @@ struct TestHost {
     seen: Arc<Mutex<Vec<Seen>>>,
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
     by_display: ByDisplay,
+    scanout_log: Arc<Mutex<ScanoutLog>>,
 }
 
 /// What a host was handed, by display: each present, kept present and colour part
@@ -143,6 +163,12 @@ impl Host for TestHost {
     fn refreshed(&self, display: u32) {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         self.by_display.lock().push((display, None));
+    }
+    fn scanout_written(&self, display: u32, span: Option<(u64, u64)>) -> bool {
+        let mut log = self.scanout_log.lock();
+        log.asks.push((display, span));
+        // A watch's end reads nothing of the log, so it leaves a write for the next watch's ask.
+        !log.kept || (span.is_some() && std::mem::take(&mut log.written))
     }
     fn ring_degraded(&self, kind: RingDegradation) {
         self.degraded.lock().push(kind);
@@ -206,6 +232,10 @@ struct Rig {
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
     /// What the host was handed, by display.
     by_display: ByDisplay,
+    /// Display 0's screen shows the scanout (`Screen::shows_scanout`): true at first.
+    shows: Arc<AtomicBool>,
+    /// What the host was asked of the scanout's pages, and its log, which a test keeps.
+    scanout_log: Arc<Mutex<ScanoutLog>>,
     /// The guest's count of the submission ring.
     produced: u64,
     /// The guest's count of the completion ring.
@@ -240,6 +270,7 @@ impl Rig {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let degraded = Arc::new(Mutex::new(Vec::new()));
         let by_display = Arc::new(Mutex::new(Vec::new()));
+        let scanout_log = Arc::new(Mutex::new(ScanoutLog::default()));
         let host = TestHost {
             interrupts: Arc::clone(&interrupts),
             presented: Arc::clone(&presented),
@@ -247,6 +278,7 @@ impl Rig {
             seen: Arc::clone(&seen),
             degraded: Arc::clone(&degraded),
             by_display: Arc::clone(&by_display),
+            scanout_log: Arc::clone(&scanout_log),
         };
         let mut rig = Rig::made(Box::new(host), Lanes::default(), count, connected);
         rig.interrupts = interrupts;
@@ -255,6 +287,7 @@ impl Rig {
         rig.seen = seen;
         rig.degraded = degraded;
         rig.by_display = by_display;
+        rig.scanout_log = scanout_log;
         rig
     }
 
@@ -292,6 +325,7 @@ impl Rig {
         let region = Arc::new(Region::with_tail(REGION_SIZE as usize, tail).unwrap());
         let rates = Arc::new(Mutex::new(Vec::new()));
         let fixed = Arc::new(Mutex::new(None));
+        let shows = Arc::new(AtomicBool::new(true));
         let boxed = (screens.iter().enumerate())
             .map(|(i, (mode, told))| {
                 let screen: Box<dyn Screen> = Box::new(TestScreen {
@@ -308,6 +342,11 @@ impl Rig {
                     },
                     told: Arc::clone(told),
                     paced: Arc::clone(&paced[i]),
+                    shows: if i == 0 {
+                        Arc::clone(&shows)
+                    } else {
+                        Arc::new(AtomicBool::new(true))
+                    },
                 });
                 screen
             })
@@ -334,6 +373,8 @@ impl Rig {
             seen: Arc::new(Mutex::new(Vec::new())),
             degraded: Arc::new(Mutex::new(Vec::new())),
             by_display: Arc::new(Mutex::new(Vec::new())),
+            shows,
+            scanout_log: Arc::default(),
             produced: 0,
             consumed: 0,
             seqno: 0,
@@ -475,6 +516,42 @@ impl Rig {
         self.region()
             .atomic_u32(RGFX_CONTROL_COMPLETE_OFFSET + 0xc0)
             .store(1, Ordering::SeqCst);
+    }
+
+    /// Waits, [`PATIENCE`] polls at most, for the host to have counted `count` interrupts, and
+    /// fails where it never does or counts more (a rig whose host is the [`TestHost`]). The device
+    /// raises after it publishes the event, on the thread that posts it
+    /// ([`Host::raise_interrupt`]), so a guest that looks at the ring may find the event before
+    /// the raise: a guest that armed the ring waits for the interrupt, and takes the event only
+    /// then. One that takes it inside the post, between its publish and its look at `consumer`,
+    /// is a guest awake that took every record, for which the post arms the ring again and raises
+    /// nothing ([`crate::ring::rearm_or_raise`]).
+    fn interrupts_reach(&self, count: u32) {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        assert!(
+            eventually(|| seen() >= count),
+            "the host counted {} interrupts, never {count}",
+            seen()
+        );
+        assert_eq!(
+            seen(),
+            count,
+            "the host counted more interrupts than {count}"
+        );
+    }
+
+    /// Whether the host's count of interrupts stays `count` over `polls` polls a millisecond's
+    /// sleep apart: what a check that the device raises nothing waits, a span of its own, as a
+    /// raise comes after the event it is for ([`Self::interrupts_reach`]).
+    fn interrupts_stay(&self, count: u32, polls: u32) -> bool {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        for _ in 0..polls {
+            if seen() != count {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        seen() == count
     }
 
     fn told(&self) -> Vec<Told> {
@@ -938,11 +1015,11 @@ fn get_displays_answers_the_screen_s_mode() {
             1, 0, 1, 0, 4, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 0
         ]
     );
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 0, "not armed");
+    assert!(rig.interrupts_stay(0, 200), "not armed: nothing raised");
     rig.arm();
     rig.send(get_displays());
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     let armed = rig
         .region()
         .atomic_u32(RGFX_CONTROL_COMPLETE_OFFSET + 0xc0)
@@ -1019,16 +1096,16 @@ fn a_record_taken_before_the_clear_leaves_the_ring_armed() {
     };
     rig.send(get_displays());
     rig.event().unwrap();
-    assert_eq!(
-        rig.interrupts.load(Ordering::SeqCst),
-        0,
-        "taken: nothing raised"
-    );
+    // The post publishes the record, then clears `armed` and arms it again, all under the ring's
+    // lock: once the lock is free, the post is over.
+    drop(rig.device.shared.completion.lock());
     assert_eq!(armed(&rig), 1, "the guest's arm stands");
+    assert!(rig.interrupts_stay(0, 200), "taken: nothing raised");
     take.store(false, Ordering::SeqCst);
     rig.send(get_displays());
+    // The guest that armed and did not take waits for the interrupt (`Rig::interrupts_reach`).
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(armed(&rig), 0);
 }
 
@@ -1199,28 +1276,102 @@ fn unknown_and_short_commands_are_answered() {
 
 /// The refreshes' times keep to their grid, a period apart from the first, as a panel's vblanks
 /// do: a thread that wakes late for a tick still stamps the tick's time, and one held over
-/// periods skips to the grid's last tick before now, then goes on a period at a time
+/// periods skips to the grid's last tick not after now, then goes on a period at a time; the grid
+/// counts every tick it moves on by, skipped or not, as a panel's vblank counter counts them
 #[test]
 fn refresh_times_keep_to_their_grid_under_a_late_wake() {
     const PERIOD: u64 = 8_333_333;
     let start = 1_000_000_000;
     let mut grid = super::RefreshGrid::new(start);
     // On time: the thread asks before the tick, and sleeps to it.
-    assert_eq!(grid.next(PERIOD, start + 10), start + PERIOD);
+    assert_eq!(grid.advance(PERIOD, start + 10), (start + PERIOD, 1));
     // Asked 400 us after that tick (it woke late, and the refresh took its time): the next is
     // still a period after the tick, not after the wake.
     assert_eq!(
-        grid.next(PERIOD, start + PERIOD + 400_000),
-        start + 2 * PERIOD
+        grid.advance(PERIOD, start + PERIOD + 400_000),
+        (start + 2 * PERIOD, 1)
     );
-    // Held 2.5 periods past the tick it slept to: no burst, the grid's last tick before now.
+    // Held 2.5 periods past the tick it slept to: no burst, the grid's last tick before now,
+    // and the ticks at 3 and 4 periods both count.
     let now = start + 2 * PERIOD + 5 * PERIOD / 2;
-    assert_eq!(grid.next(PERIOD, now), start + 4 * PERIOD);
-    assert_eq!(grid.next(PERIOD, now + 1), start + 5 * PERIOD);
-    // A new mode's period runs from the last tick.
+    assert_eq!(grid.advance(PERIOD, now), (start + 4 * PERIOD, 2));
+    assert_eq!(grid.advance(PERIOD, now + 1), (start + 5 * PERIOD, 1));
+    // A new mode's period runs from the last tick, and its ticks count in that period.
     assert_eq!(
-        grid.next(2 * PERIOD, start + 5 * PERIOD),
-        start + 7 * PERIOD
+        grid.advance(2 * PERIOD, start + 5 * PERIOD),
+        (start + 7 * PERIOD, 1)
+    );
+    // Asked exactly on a tick past the next: that tick is the grid's, and both count.
+    assert_eq!(
+        grid.advance(2 * PERIOD, start + 11 * PERIOD),
+        (start + 11 * PERIOD, 2)
+    );
+}
+
+/// A refresh after skipped ticks moves `VBLANK`'s count on by every tick, so the guest's period
+/// (time over count between two `VBLANK`s) stays the display's, not a multiple of it
+#[test]
+fn a_vblank_after_skipped_ticks_counts_each() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    rig.told();
+    rig.device.shared.refresh_ticks(0, 1000, 1);
+    let first = RgfxVblank::read_from_bytes(&rig.event().unwrap())
+        .unwrap()
+        .count;
+    rig.device.shared.refresh_ticks(0, 4000, 3);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count.wrapping_sub(first), v.host_time_ns), (3, 4000));
+}
+
+/// The refresh thread's step (`Shared::refresh_on_grid`) hands its grid's ticks to the refresh:
+/// asked three and a half periods after the grid's last tick, it refreshes once, stamped with the
+/// grid's last tick not after the ask, and that one `VBLANK`'s count moves on by the three ticks
+/// the grid passed; asked before the next tick, it waits to it, and the count moves on by one
+#[test]
+fn a_refresh_three_periods_late_is_one_vblank_counting_three_ticks() {
+    const PERIOD: u64 = 16_666_667;
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    rig.told();
+    let shared = Arc::clone(&rig.device.shared);
+    let start = 1_000_000_000;
+    let mut grid = super::RefreshGrid::new(start);
+    let mut waits = Vec::new();
+    let mut wait = |tick: u64| {
+        waits.push(tick);
+        true
+    };
+    let mut refresh = |now| shared.refresh_on_grid(0, &mut grid, PERIOD, now, &mut wait);
+    assert!(refresh(start + 10));
+    let first = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(first.host_time_ns, start + PERIOD);
+    // Three and a half periods after that tick: the ticks at 2, 3 and 4 periods have passed.
+    let late = start + PERIOD + 7 * PERIOD / 2;
+    assert!(refresh(late));
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (v.count.wrapping_sub(first.count), v.host_time_ns),
+        (3, start + 4 * PERIOD)
+    );
+    assert!(rig.quiet_for(5), "one VBLANK for the three ticks");
+    assert!(refresh(late + 10));
+    let w = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (w.count.wrapping_sub(v.count), w.host_time_ns),
+        (1, start + 5 * PERIOD)
+    );
+    assert_eq!(
+        waits,
+        [start + PERIOD, start + 4 * PERIOD, start + 5 * PERIOD]
     );
 }
 
@@ -1254,6 +1405,92 @@ fn a_refresh_presents_the_scanout_and_sends_vblank() {
     rig.refresh();
     assert!(rig.quiet_for(2000));
     assert_eq!(rig.refreshes.load(Ordering::SeqCst), 4);
+}
+
+/// Where the host keeps a dirty log of the scanout's pages, a refresh shows the scanout again only
+/// where the log says the guest wrote it since the last ask, which names the scanout's span: a
+/// refresh over unwritten pages shows nothing, while `VBLANK` carries every refresh's count as
+/// before, and a write shows once. Once the screen shows no scanout the watch ends, told to the
+/// host once, and nothing more is asked until the screen shows the scanout again, which starts a
+/// new watch; a blanked scanout ends it too
+#[test]
+fn a_refresh_presents_the_scanout_only_when_the_host_saw_it_written() {
+    const REFRESHES: u64 = 10;
+    let mut rig = Rig::new();
+    rig.scanout_log.lock().kept = true;
+    rig.start();
+    let alloc = RGFX_ALLOCATIONS_OFFSET;
+    rig.send(scanout(16, 4, 128, alloc));
+    rig.complete();
+    rig.told();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    let mut counts = Vec::new();
+    let mut refresh = |rig: &mut Rig| {
+        rig.refresh();
+        let bytes = rig.event().expect("a VBLANK");
+        let v = RgfxVblank::read_from_bytes(&bytes).unwrap();
+        assert_eq!(v.header.r#type, RGFX_EVT_VBLANK);
+        counts.push(v.count);
+    };
+    for _ in 0..REFRESHES {
+        refresh(&mut rig);
+    }
+    assert_eq!(
+        rig.told(),
+        [],
+        "a refresh over unwritten pages showed the scanout"
+    );
+    let span = Some((alloc, 128 * 3 + 16 * 4));
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        vec![(0, span); REFRESHES as usize]
+    );
+
+    // A write, as the log saw it: the next refresh shows the scanout, once.
+    rig.scanout_log.lock().written = true;
+    refresh(&mut rig);
+    assert_eq!(rig.told(), [Told::Present]);
+    refresh(&mut rig);
+    assert_eq!(rig.told(), []);
+
+    // The screen shows something else: the watch ends, told once, and nothing is asked after.
+    rig.shows.store(false, Ordering::SeqCst);
+    rig.scanout_log.lock().asks.clear();
+    rig.scanout_log.lock().written = true;
+    refresh(&mut rig);
+    refresh(&mut rig);
+    assert_eq!(rig.told(), []);
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        [(0, None)]
+    );
+
+    // It shows the scanout again: a new watch asks, and shows what the log saw.
+    rig.shows.store(true, Ordering::SeqCst);
+    refresh(&mut rig);
+    assert_eq!(rig.told(), [Told::Present]);
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        [(0, span)]
+    );
+    assert_eq!(
+        counts,
+        (1..=REFRESHES + 5).collect::<Vec<_>>(),
+        "a refresh posted no VBLANK"
+    );
+
+    // A blanked scanout ends the watch, told once.
+    rig.send(scanout(0, 0, 0, 0));
+    rig.complete();
+    rig.told();
+    rig.refresh();
+    rig.refresh();
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        [(0, None)]
+    );
+    assert_eq!(rig.told(), []);
 }
 
 /// Once the guest has been told the display's mode, a change of the screen's mode is told
@@ -2427,6 +2664,11 @@ fn a_command_queue_gets_its_own_ring_loop() {
         .store(1, Ordering::SeqCst);
     publish_command_buffer(&rig, QUEUE, 100, 55, true);
 
+    // The guest that armed waits for the interrupt, then takes the record
+    // (`Rig::interrupts_reach`).
+    seen.wait("no vector was raised", |seen| {
+        !seen.vectors.lock().is_empty()
+    });
     // The completion lands on the queue's completion ring, with the submission seqno.
     let done = first_queue_completion(&rig).expect("a CB_COMPLETE on the queue ring");
     assert_eq!(done.header.r#type, RGFX_EVT_CB_COMPLETE);

@@ -30,10 +30,16 @@
 //!   their bytes and the barriers that moved them home after it; heap textures' images moved out
 //!   of the undefined layout before a command that writes them, after another resource of their
 //!   heap may have written their bytes; the draws that read an attachment of their own pass in
-//!   place, through the attachment feedback loop, and the copies into the image's shadow such a
-//!   draw takes first on a device without the loop; the draws beyond a draw's own that a pipeline
+//!   place, through the attachment feedback loop, then those that read a colour attachment in
+//!   place on a device without the loop, through the input attachment the pass renders it as, and
+//!   the by-region barriers inside the pass before such reads after earlier draws Metal orders
+//!   before them (which count in the barriers too), and the copies into the image's shadow a
+//!   draw there that reads otherwise takes first; the draws beyond a draw's own that a pipeline
 //!   state whose fragment function writes `[[stencil]]` takes on a device without
-//!   `VK_EXT_shader_stencil_export`, one for each stencil bit and one for the depth; the acquires
+//!   `VK_EXT_shader_stencil_export`, one for each stencil bit and one for the depth; the
+//!   executions of indirect command buffers' commands that render encoders recorded, and the
+//!   commands their ranges named (a range in a buffer, which only the GPU reads, at the indirect
+//!   command buffer's size, the most it runs); the acquires
 //!   of another API's writes; the barriers rt recorded; the bytes its commits' copy-ins copied
 //!   from Managed buffers' bytes into their device copies; the releases of a texture or block an
 //!   unsent upload held, their bytes, and the sends of uploads they started; the sends of groups a
@@ -211,8 +217,12 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
         texture_clear_barriers,
         heap_moves,
         attachment_loop_reads,
+        attachment_in_place_reads,
+        in_pass_barriers,
         attachment_read_copies,
         stencil_bit_draws,
+        indirect_executions,
+        indirect_execution_commands,
         external_acquires,
         barriers,
         managed_bytes_captured,
@@ -375,9 +385,17 @@ mod tests {
         now.heap_moves = 2 + 5;
         before.attachment_loop_reads = 30;
         now.attachment_loop_reads = 30 + 14;
+        before.attachment_in_place_reads = 20;
+        now.attachment_in_place_reads = 20 + 11;
+        before.in_pass_barriers = 6;
+        now.in_pass_barriers = 6 + 3;
         now.attachment_read_copies = 1;
         before.stencil_bit_draws = 8;
         now.stencil_bit_draws = 8 + 16;
+        before.indirect_executions = 10;
+        now.indirect_executions = 10 + 4;
+        before.indirect_execution_commands = 300;
+        now.indirect_execution_commands = 300 + 96;
         now.external_acquires = 2;
         now.barriers = 40 + 9;
         now.managed_bytes_captured = 1_000_000 + 98_304;
@@ -425,8 +443,9 @@ mod tests {
              over-copies 4096 (dma-buf 4000, pitch 96), resolve copies 2048; counted \
              texture_clears 2, \
              texture_clear_bytes 524288, texture_clear_barriers 1, heap_moves 5, \
-             attachment_loop_reads 14, attachment_read_copies 1, stencil_bit_draws 16, \
-             external_acquires 2, barriers 9, \
+             attachment_loop_reads 14, attachment_in_place_reads 11, in_pass_barriers 3, \
+             attachment_read_copies 1, stencil_bit_draws 16, indirect_executions 4, \
+             indirect_execution_commands 96, external_acquires 2, barriers 9, \
              managed_bytes_captured 98304, held_releases 3, held_release_bytes \
              16842752, held_release_starts 1, held_starts 6, held_start_gap_nanos 250000, \
              pipeline_creation_nanos 7250000, translation_nanos 3125000, untimed_command_buffers \
@@ -456,7 +475,9 @@ mod tests {
             part.ends_with(
                 "over-copies 0, resolve copies 0; counted texture_clears 0, texture_clear_bytes 0, \
                  texture_clear_barriers 0, heap_moves 0, attachment_loop_reads 0, \
-                 attachment_read_copies 0, stencil_bit_draws 0, external_acquires 0, barriers 0, \
+                 attachment_in_place_reads 0, in_pass_barriers 0, attachment_read_copies 0, \
+                 stencil_bit_draws 0, indirect_executions 0, indirect_execution_commands 0, \
+                 external_acquires 0, barriers 0, \
                  managed_bytes_captured 0, held_releases 0, held_release_bytes 0, \
                  held_release_starts 0, held_starts 0, held_start_gap_nanos 0, \
                  pipeline_creation_nanos 0, translation_nanos 0, untimed_command_buffers 0, \

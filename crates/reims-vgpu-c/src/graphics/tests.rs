@@ -27,6 +27,7 @@ fn callbacks() -> RvgGraphicsCallbacks {
         cursor_move_at: None,
         pool_add: None,
         pool_remove: None,
+        scanout_written: None,
     }
 }
 
@@ -357,6 +358,71 @@ fn a_callback_table_without_route_doorbell_is_taken() {
     }
 }
 
+/// A host's scanout_written, which no device of these tests calls.
+unsafe extern "C-unwind" fn scanout_written_cb(
+    _ctx: *mut c_void,
+    _display: u32,
+    _bar: u32,
+    _offset: u64,
+    _length: u64,
+) -> bool {
+    true
+}
+
+/// A callback table whose `struct_size` ends before `scanout_written`, as a host built before the
+/// field writes it, is taken, and the function past its size is not read: the host keeps no dirty
+/// log, and each refresh draws the scanout again while the window shows it, as `reims-vgpu`'s
+/// `a_refresh_draws_the_scanout_again_while_no_surface_shows` holds for a device without one
+#[test]
+fn a_callback_table_without_scanout_written_is_taken_and_keeps_no_log() {
+    let cb = RvgGraphicsCallbacks {
+        struct_size: std::mem::offset_of!(RvgGraphicsCallbacks, scanout_written) as u32,
+        destroy: None,
+        scanout_written: Some(scanout_written_cb),
+        ..callbacks()
+    };
+    // SAFETY: a live table, its size the field's offset.
+    let read = unsafe { sized::read(&cb) }.unwrap().unwrap();
+    assert!(
+        read.scanout_written.is_none(),
+        "the field past the size was read"
+    );
+    let whole = RvgGraphicsCallbacks {
+        struct_size: size_of::<RvgGraphicsCallbacks>() as u32,
+        ..cb
+    };
+    // SAFETY: a live table of the library's size.
+    let read = unsafe { sized::read(&whole) }.unwrap().unwrap();
+    assert!(read.scanout_written.is_some());
+    let c = config(&cb);
+    let mut device = std::ptr::null_mut();
+    // SAFETY: a live config and out-pointer; then a live device, released.
+    unsafe {
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        rvg_graphics_device_release(device);
+    }
+}
+
+/// scanout_written names a span in BAR 2 by its region offset, one from `RGFX_SCANOUTS_OFFSET`
+/// (display 1 and up on a device whose displays have a connected state) by its offset in BAR 5,
+/// and a watch's end as BAR 0, offset 0 and length 0
+#[test]
+fn scanout_written_names_each_span_by_its_bar() {
+    let (alloc, scanouts) = (
+        RVG_GRAPHICS_ALLOCATIONS_OFFSET,
+        reims_vgpu_graphics::wire::RGFX_SCANOUTS_OFFSET,
+    );
+    assert_eq!(
+        scanout_bar(Some((alloc, 4096))),
+        (RVG_GRAPHICS_PCI_BAR_REGION, alloc, 4096)
+    );
+    assert_eq!(
+        scanout_bar(Some((scanouts + 0x1000, 64))),
+        (RVG_GRAPHICS_PCI_BAR_SCANOUTS, 0x1000, 64)
+    );
+    assert_eq!(scanout_bar(None), (0, 0, 0));
+}
+
 /// The doorbell pages the host maps decide the wire's `DOORBELL_PAGES` (`FEATURES_HI` bit 14): a
 /// config with `doorbell_pages` 1 offers it, one with 0 does not, and so does a config whose
 /// `struct_size` ends before the field, whatever lies past it; any other value is refused. A
@@ -530,8 +596,9 @@ fn each_headless_display_offers_its_own_of_the_configs_modes() {
     assert_eq!(displays_of(&c).1, one);
 }
 
-/// A display count past `RVG_GRAPHICS_DISPLAYS_MAX`, and display windows not given exactly where
-/// display 0's window is, are refused once the tables are the library's, running their destroys
+/// A display count past `RVG_GRAPHICS_DISPLAYS_MAX`, display windows not given exactly where
+/// display 0's window is, and a window whose ratio steps by more than 256 pixels, are refused once
+/// the tables are the library's, running their destroys
 #[test]
 fn refused_display_configs() {
     let cb = callbacks();
@@ -540,6 +607,8 @@ fn refused_display_configs() {
         callbacks: std::ptr::null(),
         mode_width: 0,
         mode_height: 0,
+        ratio_width: 0,
+        ratio_height: 0,
     };
     let one: [*const RvgWindowConfig; 1] = [&window];
     let none: [*const RvgWindowConfig; 1] = [std::ptr::null()];
@@ -567,6 +636,20 @@ fn refused_display_configs() {
     // Windows given for a device of one display.
     c.display_count = 1;
     c.display_windows = one.as_ptr();
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    // A window whose ratio, 43:18, steps by 688 x 288 pixels: display 0's, and display 1's.
+    let wide = RvgWindowConfig {
+        ratio_width: 43,
+        ratio_height: 18,
+        ..window
+    };
+    c.display_windows = std::ptr::null();
+    c.window = &wide;
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    let wide_second: [*const RvgWindowConfig; 1] = [&wide];
+    c.display_count = 2;
+    c.window = &window;
+    c.display_windows = wide_second.as_ptr();
     assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
 }
 

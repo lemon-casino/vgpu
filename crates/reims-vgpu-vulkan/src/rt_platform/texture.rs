@@ -1,6 +1,6 @@
 //! The rt platform's textures ([`RtTexture`]): rt's textures, made by the device's
-//! `newTextureWithDescriptor:` ([`make`]) and by a texture's views, each an optimal image in
-//! device-local memory (or a view of one) that the guest's CPU reaches only through
+//! `newTextureWithDescriptor:` ([`make_or_cause`]) and by a texture's views, each an optimal
+//! image in device-local memory (or a view of one) that the guest's CPU reaches only through
 //! `replaceRegion:`; and textures over a buffer's bytes, made by the buffers' piece
 //! (`super::buffer`) through [`make_over`], of the buffer's storage mode, a tiled one of more
 //! levels among them, an image of the platform's own that takes the bytes at its first use
@@ -119,7 +119,7 @@ use crate::core::platform::Platform;
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::resource::{GpuResource, Texture};
 use crate::core::platform::types::{MtlRegion, NsRange, Swizzle};
-use crate::core::platform::values::TextureDesc;
+use crate::core::platform::values::{NilCause, TextureDesc};
 use crate::core::raise::RaiseResult;
 use crate::core::sync::Mutex;
 
@@ -306,8 +306,15 @@ pub struct RtTexture {
     /// (`super::copied`); unset for any other.
     copied: OnceLock<Arc<Copied>>,
     /// The buffer it lies over and which bytes of it, and a view's of one: what the recorder
-    /// writes for it ([`crate::recorder`]); unset for any other.
+    /// writes for it ([`crate::recorder`]), what a lost device's tables give as its range
+    /// (`super::fault`), and the bytes of a copy a command buffer's use of it syncs
+    /// (`super::copied`'s `Used::texture`); unset for any other.
     over: OnceLock<(Weak<RtBuffer>, Range<u64>)>,
+    /// Set where it is rt's texture over both planes of the surface a buffer stands for
+    /// (`RtBuffer::ycbcr_texture`), and a view's of one: `over` names plane 0's bytes alone, and
+    /// a command buffer's use of it syncs every byte of the buffer in a copy (`super::copied`'s
+    /// `Used::texture`); unset for any other.
+    two_plane: OnceLock<()>,
     /// The buffer of the platform's own it lies over, a device-placed texture buffer's
     /// ([`make_texture_buffer`]), and a view's of one: held, so it goes with the last of them;
     /// unset for any other.
@@ -469,7 +476,8 @@ impl RtTexture {
     }
 
     /// The buffer it lies over and which bytes of it, where it lies over one, a view's of one
-    /// among them: what the recorder writes for it ([`crate::recorder`]).
+    /// among them: what the recorder writes for it ([`crate::recorder`]), and what a lost
+    /// device's tables and a copy's syncs read (`super::fault`, `super::copied`).
     pub(crate) fn over(&self) -> Option<&(Weak<RtBuffer>, Range<u64>)> {
         self.over.get()
     }
@@ -482,6 +490,18 @@ impl RtTexture {
     /// Notes that it lies over `bytes` of `buffer`: once, as the buffers' piece makes it.
     pub(super) fn set_over(&self, buffer: Weak<RtBuffer>, bytes: Range<u64>) {
         let _ = self.over.set((buffer, bytes));
+    }
+
+    /// Notes that it is rt's texture over both planes of the surface a buffer stands for
+    /// (`RtBuffer::ycbcr_texture`): once, as the buffers' piece makes it.
+    pub(super) fn set_two_plane(&self) {
+        let _ = self.two_plane.set(());
+    }
+
+    /// Whether it is rt's texture over both planes of the surface a buffer stands for, or a view
+    /// of one.
+    pub(super) fn is_two_plane(&self) -> bool {
+        self.two_plane.get().is_some()
     }
 
     /// The host's read-back (`reims_vgpu`'s `ApiPlatform::read_pixels`): the whole of level 0 and
@@ -630,6 +650,7 @@ impl RtObj<RtTexture> {
             tiled: self.tiled.clone(),
             copied: self.copied.clone(),
             over: self.over.clone(),
+            two_plane: self.two_plane.clone(),
             held: match self.held.get() {
                 Some(buffer) => OnceLock::from(buffer.clone_ref()),
                 None => OnceLock::new(),
@@ -792,15 +813,27 @@ fn undo(
 /// `newTextureWithDescriptor:` of `desc` on `device`, for `sel`: rt's texture of the descriptor,
 /// at the guest's index where it places one and shaders reach the texture, else at one of the
 /// platform's own where shaders reach it (the module's docs). Nil where rt refuses it, counted.
-pub fn make(
+/// Each make is a read of the Private peak's (`super::device::note_private_peak`), as a texture
+/// placed in a texture block can take a new Private allocation that no take of a block makes.
+/// The nil's cause is rt's refusal's of the make (`super::unbuilt::nil_cause`), any other
+/// refusal's of no memory.
+pub fn make_or_cause(
     device: &RtObj<RtDevice>,
     sel: &'static str,
     desc: &TextureDesc,
-) -> Option<RtObj<RtTexture>> {
+) -> Result<RtObj<RtTexture>, NilCause> {
     let options = desc.resource_options.unwrap_or(0);
-    let make = |d: &rt::TextureDescriptor, index: Option<u32>| device.rt().new_texture(d, index);
+    let cause = std::cell::Cell::new(NilCause::Other);
+    let make = |d: &rt::TextureDescriptor, index: Option<u32>| {
+        let made = device.rt().new_texture(d, index);
+        super::device::note_private_peak(&device.rt().counters().gauges());
+        if let Err(error) = &made {
+            cause.set(super::unbuilt::nil_cause(error));
+        }
+        made
+    };
     let diag = |shape: &Shape| Made::new(Call::Plain, shape);
-    made_of(device, sel, desc, options, make, diag)
+    made_of(device, sel, desc, options, make, diag).ok_or_else(|| cause.get())
 }
 
 /// `newTextureWithDescriptor:` of a texture buffer (`MTLTextureTypeTextureBuffer`) of
@@ -812,10 +845,11 @@ pub fn make(
 /// of the format (`Device::minimum_texture_buffer_alignment`, the device's
 /// `minimumTextureBufferAlignmentForPixelFormat:`); then the texture over it from offset 0, rows
 /// `bytesPerRow` apart, as the buffer's `newTextureWithDescriptor:offset:bytesPerRow:` makes it,
-/// at the index [`make`] would give it. The texture holds the buffer ([`RtTexture::held`]), which
-/// goes with it. The buffer is the platform's: the guest names it by no object id, GPU address or
-/// resource index, and the call stays the device's in a recording. Nil where rt refuses the
-/// format as a texture buffer, the buffer or the texture, counted under `sel`.
+/// at the index [`make_or_cause`] would give it. The texture holds the buffer
+/// ([`RtTexture::held`]), which goes with it. The buffer is the platform's: the guest names it by
+/// no object id, GPU address or resource index, and the call stays the device's in a recording.
+/// Nil where rt refuses the format as a texture buffer, the buffer or the texture, counted under
+/// `sel`.
 pub(super) fn make_texture_buffer(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -896,10 +930,10 @@ pub(super) fn make_texture_buffer_in(
 }
 
 /// A texture of `desc` over a buffer's or a heap's memory of the resource options `held`, for
-/// `sel`: the texture `over` makes of rt's descriptor at the index [`make`] would give it (rt's
-/// `Buffer::new_texture`, `Device::new_heap_texture`), answering the descriptor's options with
-/// `held`'s bits `taken` (a buffer's storage mode, as rt makes the texture of the buffer's whatever
-/// the descriptor's; a heap's modes, which its resources take), what it is for the boot
+/// `sel`: the texture `over` makes of rt's descriptor at the index [`make_or_cause`] would give
+/// it (rt's `Buffer::new_texture`, `Device::new_heap_texture`), answering the descriptor's options
+/// with `held`'s bits `taken` (a buffer's storage mode, as rt makes the texture of the buffer's
+/// whatever the descriptor's; a heap's modes, which its resources take), what it is for the boot
 /// diagnostics `diag`'s of its shape, lying over `copied` where the memory is a copy of host
 /// pages (`super::copied`). Nil where rt refuses it, counted.
 pub(super) fn make_over(
@@ -981,6 +1015,7 @@ fn answered(
         tiled: OnceLock::new(),
         copied: OnceLock::new(),
         over: OnceLock::new(),
+        two_plane: OnceLock::new(),
         held: OnceLock::new(),
     })
 }
@@ -1047,6 +1082,7 @@ pub(super) fn drawable(
         tiled: OnceLock::new(),
         copied: OnceLock::new(),
         over: OnceLock::new(),
+        two_plane: OnceLock::new(),
         held: OnceLock::new(),
     });
     super::fault::name_role_texture(&drawable, super::fault::Role::SwapchainImage);

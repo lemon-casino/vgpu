@@ -200,16 +200,19 @@ pub fn owned_by_me(_m: &std::fs::Metadata) -> bool {
 /// What tells the file at `path` from another put there since: its volume's serial number and
 /// its file index, which a new file has its own of, as std's metadata does not give. Not its
 /// creation time: NTFS gives a file made at a name moments after another left it that file's
-/// creation time (its "tunneling"), as an update's set-aside copy is made. None where the file
-/// cannot be opened to read its attributes.
+/// creation time (its "tunneling"), as an update's set-aside copy is made. A directory's too: it
+/// opens only with FILE_FLAG_BACKUP_SEMANTICS, which a file's open takes as well. None where the
+/// file cannot be opened to read its attributes.
 pub fn file_id(path: &Path, _m: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle,
     };
     let f = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -425,7 +428,9 @@ pub fn may_be_qemu(pid: i32) -> bool {
 /// list, so the process is made here from `cmd`'s program, arguments, environment changes and
 /// directory ([`command_line`], [`environment`]); its standard I/O settings are not read, nor an
 /// `env_clear`, which reims-ctl does not use.
-pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<()> {
+///
+/// The [`Detached`] it returns holds the process open, which tells when it ends, until it drops.
+pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<Detached> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
     use windows_sys::Win32::System::Threading::{
@@ -456,16 +461,27 @@ pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<()> {
             log.as_raw_handle(),
         )
     };
-    match create(flags | CREATE_BREAKAWAY_FROM_JOB) {
+    let process = match create(flags | CREATE_BREAKAWAY_FROM_JOB) {
         // A job that keeps its processes refuses the breakaway.
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => create(flags),
         r => r,
+    }?;
+    Ok(Detached(process))
+}
+
+/// A process [`spawn_detached`] ran, open until this drops.
+pub struct Detached(Process);
+
+impl Detached {
+    /// Whether it has ended.
+    pub fn ended(&self) -> bool {
+        self.0.ended()
     }
 }
 
 /// Makes the process `line` runs, with `flags`, the environment block `env` (this process's
 /// where None) and the directory `dir` (this process's where None), its standard input `stdin`
-/// and its output and errors `out`, which are the only handles it inherits.
+/// and its output and errors `out`, which are the only handles it inherits, and returns it open.
 fn create_process(
     mut line: Vec<u16>,
     env: Option<&[u16]>,
@@ -473,7 +489,7 @@ fn create_process(
     flags: u32,
     stdin: windows_sys::Win32::Foundation::HANDLE,
     out: windows_sys::Win32::Foundation::HANDLE,
-) -> io::Result<()> {
+) -> io::Result<Process> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -548,13 +564,11 @@ fn create_process(
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the new process's handles, this function's own, closed once.
-    unsafe {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    // SAFETY: the new process's thread handle, this function's own, closed once.
+    unsafe { CloseHandle(pi.hThread) };
     drop(list);
-    Ok(())
+    // Its process handle, with every access, closed once where the Process drops.
+    Ok(Process(pi.hProcess))
 }
 
 /// `cmd`'s program and arguments as a command line, NUL-terminated, written as std's `Command`
@@ -654,26 +668,29 @@ fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): about
-/// twice [`QEMU_EXIT_MEASURED`] ([`super::follows_the_measured_exit`]).
+/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): 60 s,
+/// which covers QEMU's bounded exit ([`super::qemu_exit_bound`]) with [`QEMU_EXIT_MEASURED`],
+/// 46.61 s, with room for the spread of the exits measured here, 2.4 to 28.1 s in three boots.
 pub const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The longest QEMU took to end on Windows, from the guest's shutdown to the process's end.
-/// **Measured** on an Intel UHD Graphics 630, Windows 11, 2026-11-20, three boots of a macOS
-/// 26.7.2 guest stopped after Safari ran a WebGL page: 2.4, 4.9 and 28.1 s. In the 28.1 s, QEMU
-/// called `ExitProcess` 1.4 s after the shutdown, and its process ended 26.7 s after that. A stop
-/// that gave QEMU 15 s after `quit` (10 s, then 5 s after `TerminateProcess`) ended in "did not
-/// exit", with QEMU gone 2 s later.
+/// The longest QEMU took to end on Windows, from the guest's shutdown to the process's end: the
+/// rest of QEMU's exit past its bounded waits ([`super::qemu_exit_bound`]). **Measured** on an
+/// Intel UHD Graphics 630, Windows 11, 2026-11-20, three boots of a macOS 26.7.2 guest stopped
+/// after Apple's browser ran a WebGL page: 2.4, 4.9 and 28.1 s. In the 28.1 s, QEMU called
+/// `ExitProcess` 1.4 s after the shutdown, and its process ended 26.7 s after that. A stop that
+/// gave QEMU 15 s after `quit` (10 s, then 5 s after `TerminateProcess`) ended in "did not exit",
+/// with QEMU gone 2 s later.
 pub const QEMU_EXIT_MEASURED: std::time::Duration = std::time::Duration::from_millis(28_100);
 
-const _: () = assert!(super::follows_the_measured_exit(
-    QUIT_WAIT,
-    QEMU_EXIT_MEASURED
-));
+const _: () = assert!(super::covers_qemu_exit(QUIT_WAIT, QEMU_EXIT_MEASURED));
 
 /// The ways a stop ends a QEMU that QMP's `quit` did not: TerminateProcess. Windows has no
 /// signal that asks a process with no console to end.
-pub const ENDS: &[super::End] = &[(terminate, "killed (TerminateProcess)")];
+pub const ENDS: &[super::End] = &[super::End {
+    send: terminate,
+    said: "killed (TerminateProcess)",
+    quits: false,
+}];
 
 fn terminate(pid: i32) {
     use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
@@ -752,7 +769,7 @@ pub fn whpx_present() -> Option<bool> {
 }
 
 /// Whether Windows has a sound output device and a recording device, as waveOut and waveIn count
-/// them. QEMU's DirectSound opens the default of each as it starts.
+/// them. QEMU's DirectSound opens the default of each as its voices start.
 pub fn sound_devices() -> super::SoundDevices {
     use windows_sys::Win32::Media::Audio::{waveInGetNumDevs, waveOutGetNumDevs};
     // SAFETY: neither takes an argument.

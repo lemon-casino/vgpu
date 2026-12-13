@@ -80,6 +80,30 @@ VM while your screen is off or blanked, its window opens when you wake the scree
 hasn't opened after 10 seconds, `reims-ctl start` says so, and says what to try if your screen is on
 and the window still doesn't open.
 
+## On an NVIDIA GTX 10-series GPU on Windows, a VM's window could freeze while it starts
+
+People with a GTX 1050 and a GTX 1070 Max-Q on Windows reported that the VM's window stopped
+changing about 2 seconds after it opened. The GPU stopped working ("device lost"), and the window
+couldn't draw again until the VM was stopped and started again.
+
+As far as their logs show, the device was lost while the window's frames were presented on a
+second queue of the GPU, apart from the queue the guest's graphics ran on. Builds from December 10
+on send the guest's graphics, the window's drawing and the window's presents all to one queue, on
+every GPU. On December 10, a person with a GTX 1070 Max-Q built our code of that day and reported
+that the device is no longer lost.
+
+We don't have one of these GPUs to test on. If yours still loses the device with a build from
+December 10 on, please tell us what happens, with the log.
+
+`REIMS_VGPU_READBACK_PRESENT` and `REIMS_VGPU_FORCE_SCANOUT_DRAW` are gone, and setting them does
+nothing. Before they went, setting both kept the GPU from writing into the window at all: each
+frame was drawn off-screen, read back, and shown through Windows itself. If you set them on a VM,
+you can clear them:
+
+```sh
+reims-ctl set mac --env REIMS_VGPU_READBACK_PRESENT= --env REIMS_VGPU_FORCE_SCANOUT_DRAW=
+```
+
 ## Video on Windows
 
 We've found three bugs when a guest plays 4K H.264 video on a Windows host. We test that on an
@@ -316,10 +340,17 @@ screen. In our tests on a 120 Hz screen, a fresh guest disk started at 60 Hz in 
 and the next start of one of those disks ran at 120 Hz; that second part rests on one pair of
 boots. Switching the guest's display to 120 Hz takes effect at once. To have it start at your
 screen's rate, set the VM's refresh rate to it (`reims-ctl set NAME --refresh-rate 120`), and
-the guest is offered that one rate alone. macOS may then start at a smaller size. In our tests on
-a 3840x2400 screen at 120 Hz, a fresh guest disk started at 1680x1050, scaled up to fill the
-window, in all three boots, and macOS didn't list the full 3840x2400 size at 120 Hz. You can
-pick another size, such as 1920x1200, in Displays settings.
+the guest is offered that one rate alone.
+
+On a screen 3840 pixels or more wide or tall, offering only rates above 119 Hz also changes the
+size the guest starts at, since macOS picks the starting size. The first time such a guest's disk
+starts, macOS starts it one size down, in HiDPI, and doesn't list the screen's full size at 1:1.
+In our tests with a macOS 26 guest on a 3840x2400 screen, with the VM's refresh rate set to 120,
+a fresh guest disk started at 1680x1050 HiDPI (drawn at 3360x2100 pixels and scaled up to fill
+the window) in all three boots, and 3840x2400 at 1:1 wasn't listed. You can still pick 1920x1200
+HiDPI at 120 Hz in Displays settings, which draws with all of the screen's 3840x2400 pixels. With
+the refresh rate set to 60 on the same screen, a fresh guest disk started at 1920x1200 HiDPI, and
+3840x2400 at 1:1 was listed.
 
 A rate that doesn't divide your screen's rate evenly also judders a little: at 50 Hz on a 120 Hz
 screen, each frame stays up for two or three of the screen's refreshes in turn. Rates that divide
@@ -360,6 +391,18 @@ adds up. macOS's own driver counts scrolling in whole steps, and nothing a devic
 a step smaller. The guest also gets the distance only, not the gesture: macOS doesn't see a swipe
 begin or end. arm64 guests scroll through their own virtual tablet instead, which gets the
 gesture too.
+
+## Text your host composes doesn't reach the guest
+
+The VM's window works like a keyboard plugged into the guest. Each key you press reaches the guest
+as the key in that place on the keyboard, and the guest's own keyboard layout decides which
+character it types. Text that your host puts together doesn't reach the guest: what a host input
+method makes of your keys (for Chinese, Japanese or Korean, say), dictation, and on Windows,
+characters a program sends as text instead of as key presses (`VK_PACKET` input).
+
+To type Chinese, Japanese or Korean, add an input source in the guest's keyboard settings and pick
+it from the input menu in the guest's menu bar. The guest then composes the text itself, with its
+own candidate window.
 
 ## Bluetooth's service restarts every 32 seconds on Intel Mac guests
 
@@ -417,6 +460,14 @@ memory to something else in the guest. On a real Mac, that use faults instead. T
 reims-vgpu keeps the host's mapping of that memory for a while after the guest lets it go: setting it
 up again each time the guest reused it made scrolling stutter on an Intel integrated GPU. The memory
 it can reach is the same VM's own, never the host's or another VM's.
+
+## A VM in a very long folder can't be shut down gently right after an update
+
+On Linux and macOS, a VM whose folder path is long enough that the folder's path plus
+`/qmp.sock` comes to 100 bytes or more (the default folders are far shorter) gets its control
+socket in a new place, so if such a VM is still running from before you update,
+`reims-ctl stop` can't ask it to shut down and powers it off when its timeout runs out: shut such
+a VM down before you update.
 
 ## On a Mac
 

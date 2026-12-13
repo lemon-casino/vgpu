@@ -1,6 +1,7 @@
-//! The rt platform's render encoders ([`RtRenderEncoder`]): rt's, one dynamic rendering of the
-//! pass its descriptor keeps (`super::descriptor`), begun as the encoder is made, into which each
-//! draw records at once.
+//! The rt platform's render encoders ([`RtRenderEncoder`]): rt's, one rendering of the pass its
+//! descriptor keeps (`super::descriptor`), begun as the encoder is made, into which each draw
+//! records at once: a dynamic rendering, or, on a device without the attachment feedback loop, a
+//! render pass object's.
 //!
 //! - **Each command is rt's call.** A list (`set*Buffers:offsets:withRange:`,
 //!   `set*Textures:withRange:`, `set*SamplerStates:withRange:` and its form with LOD clamps) is one
@@ -37,9 +38,14 @@
 //!   and an indexed patch draw through one whose type is `None`
 //!   (`Refusal::IndexedPatchDrawWithoutIndexType`).
 //! - **Attribute strides** (`setVertexBufferOffset:attributeStride:atIndex:`,
-//!   `setVertexBuffers:offsets:attributeStrides:withRange:`) bind as the calls without them: only a
-//!   layout of `MTLBufferLayoutStrideDynamic` reads a stride, and rt refuses such a state as it is
-//!   made.
+//!   `setVertexBuffers:offsets:attributeStrides:withRange:`) are rt's stride-taking binds, which
+//!   keep the stride with the binding: a layout of `MTLBufferLayoutStrideDynamic` at the slot
+//!   draws at it, and a layout of a stride of its own at its own, as Metal draws. A plain bind of
+//!   the slot binds a stride of 0 for such a layout, as an M3 Max reads it (metal2vulkan's case
+//!   `vertex-stride-plain-binds`). A fixed-function draw at a stride Vulkan's vertex input does
+//!   not fetch at (past the device's `maxVertexInputBindingStride`, not a multiple of an
+//!   attribute's component size, or other than 0 below where an attribute ends) is rt's gap
+//!   (`DrawKind::VertexStride`), where Metal draws it.
 //! - **Executions of an indirect command buffer** (`executeCommandsInBuffer:withRange:`, and
 //!   `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` of a range the GPU reads from
 //!   the buffer as the execution runs) are rt's (`super::icb`): each command draws with the
@@ -711,10 +717,14 @@ impl RtRenderEncoder {
                 offset,
                 index,
             } => e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, small(index)?)?,
-            RenderCmd::SetVertexBufferOffset { offset, index }
-            | RenderCmd::SetVertexBufferOffsetAttributeStride { offset, index, .. } => {
+            RenderCmd::SetVertexBufferOffset { offset, index } => {
                 e.set_vertex_buffer_offset(offset, small(index)?)?;
             }
+            RenderCmd::SetVertexBufferOffsetAttributeStride {
+                offset,
+                stride,
+                index,
+            } => e.set_vertex_buffer_offset_with_attribute_stride(offset, stride, small(index)?)?,
             RenderCmd::SetFragmentBufferOffset { offset, index } => {
                 e.set_fragment_buffer_offset(offset, small(index)?)?;
             }
@@ -735,8 +745,10 @@ impl RtRenderEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
-                for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                    e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
+                for (((buffer, &offset), &stride), index) in binds {
+                    let buffer = buffer.map(|b| b.rt());
+                    e.set_vertex_buffer_with_attribute_stride(buffer, offset, stride, index)?;
                 }
             }
             RenderCmd::SetFragmentBuffers {
@@ -1626,10 +1638,10 @@ mod tests {
             const { RefCell::new(None) };
     }
 
-    pub(super) fn report(sel: &'static str, stop: Option<Stop>) {
+    pub(super) fn report(sel: &'static str, stop: Stop) {
         DRAW_REFUSALS.with_borrow_mut(|seen| {
-            if let (Some(seen), Some(stop)) = (seen, &stop) {
-                let why = match stop {
+            if let Some(seen) = seen {
+                let why = match &stop {
                     Stop::Metal(why) => (*why).to_owned(),
                     Stop::Rt(error) => error.to_string(),
                     Stop::Unbuilt(_) | Stop::Counted => unreachable!("only draw and bind refusals"),
@@ -1876,12 +1888,22 @@ mod tests {
         device: &RtObj<RtDevice>,
         fragment: &RtObj<RtFunction>,
     ) -> RtObj<RtRenderPipeline> {
+        vdesc_state_strided(device, fragment, 12)
+    }
+
+    /// [`vdesc_state`] with buffer 0's layout of the stride `stride`, Metal's raw value:
+    /// `u64::MAX` is `MTLBufferLayoutStrideDynamic`, the stride its bind sets.
+    fn vdesc_state_strided(
+        device: &RtObj<RtDevice>,
+        fragment: &RtObj<RtFunction>,
+        stride: u64,
+    ) -> RtObj<RtRenderPipeline> {
         let vdesc = function(device, VDESC, "render_vdesc");
         let mut desc = FullRenderPipelineDesc::new(&vdesc, Some(fragment));
         desc.vertex_descriptor = Some(VertexDesc {
             layouts: vec![BufferLayoutDesc {
                 buffer_index: 0,
-                stride: 12,
+                stride,
                 step_function: 1,
                 step_rate: 1,
             }],
@@ -2361,13 +2383,14 @@ mod tests {
                         pipeline_state: Some(&state),
                     },
                 )
-                .unwrap();
+                .unwrap()
+                .go_on();
             let fragment = |buffer| RenderCmd::SetFragmentBuffer {
                 buffer: Some(buffer),
                 offset: 0,
                 index: 0,
             };
-            encoder.encode(on, fragment(&increment)).unwrap();
+            encoder.encode(on, fragment(&increment)).unwrap().go_on();
             encoder
                 .encode(
                     on,
@@ -2377,14 +2400,15 @@ mod tests {
                         index: 1,
                     },
                 )
-                .unwrap();
-            encoder.encode(on, draw.vertex_buffer()).unwrap();
+                .unwrap()
+                .go_on();
+            encoder.encode(on, draw.vertex_buffer()).unwrap().go_on();
             let before = counters.metrics();
             DRAW_REFUSALS.set(Some(Vec::new()));
             if batch {
-                encoder.encode_draws(on, draws).unwrap();
+                encoder.encode_draws(on, draws).unwrap().go_on();
             } else {
-                encode_each(&encoder, on, draws).unwrap();
+                encode_each(&encoder, on, draws).unwrap().go_on();
             }
             let bound = encoder
                 .open
@@ -2395,10 +2419,10 @@ mod tests {
                 .unwrap()
                 .bound_buffers
                 .clone();
-            encoder.encode(on, fragment(&marker)).unwrap();
-            encoder.encode(on, draw.primitives()).unwrap();
+            encoder.encode(on, fragment(&marker)).unwrap().go_on();
+            encoder.encode(on, draw.primitives()).unwrap().go_on();
             let refusals = DRAW_REFUSALS.take().unwrap();
-            encoder.encode(on, RenderCmd::EndEncoding).unwrap();
+            encoder.encode(on, RenderCmd::EndEncoding).unwrap().go_on();
             cb.commit(on).unwrap();
             cb.wait_until_completed(on).unwrap();
             assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
@@ -2716,6 +2740,88 @@ mod tests {
         let mut texels = [0u8; 64];
         target.read_pixels(&mut texels, 16);
         assert_eq!(texels, std::array::from_fn(|i| [0, 255, 0, 255][i % 4]));
+    }
+
+    /// A state whose vertex layout's stride is set per bind (`MTLBufferLayoutStrideDynamic`)
+    /// draws at the stride the bind sets, through each stride-taking bind
+    /// (`setVertexBuffers:offsets:attributeStrides:withRange:`,
+    /// `setVertexBufferOffset:attributeStride:atIndex:`), as a state of that stride of its own
+    /// draws; after a plain bind of the slot it reads a stride of 0, as an M3 Max reads it
+    /// (metal2vulkan's case `vertex-stride-plain-binds`), so each vertex is the first and the
+    /// triangle covers no pixel. A state of a stride of its own draws at its own whatever the
+    /// bind's, as Metal draws.
+    #[test]
+    fn a_stride_set_per_bind_draws_at_the_bind_s_stride_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = || {
+            let made = queue.command_buffer(on).expect("never a raise");
+            made.expect("a command buffer")
+        };
+        let color = function(&device, COLOR, "render_color");
+        let dynamic = vdesc_state_strided(&device, &color, u64::MAX);
+        let fixed = vdesc_state(&device, &color);
+        let buffer = triangle(&device);
+        let target = device.new_texture(
+            on,
+            &platform.texture_descriptor(&TextureDesc {
+                width: 4,
+                height: 4,
+                usage: 5,
+                ..TextureDesc::default()
+            }),
+        );
+        let target = target.expect("never a raise").expect("a render target");
+        let bound = [Some(&buffer)];
+        // Each draw in a pass cleared to red: the target's texels after it.
+        let drawn = |state, binds| {
+            let mut cmds: Vec<RenderCmd<'_, RtPlatform>> =
+                vec![RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(state),
+                }];
+            cmds.extend::<Vec<_>>(binds);
+            cmds.push(RenderCmd::DrawPrimitives {
+                primitive_type: TRIANGLE,
+                vertex_start: 0,
+                vertex_count: 3,
+            });
+            let done = CommandBufferStatus::COMPLETED;
+            assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            texels
+        };
+        let every = |texel: [u8; 4]| -> [u8; 64] { std::array::from_fn(|i| texel[i % 4]) };
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        let strided =
+            |strides: &'static [u64]| RenderCmd::<RtPlatform>::SetVertexBuffersAttributeStrides {
+                buffers: &bound,
+                offsets: &[0],
+                strides,
+                range: NsRange::new(0, 1),
+            };
+        let plain = || RenderCmd::<RtPlatform>::SetVertexBuffer {
+            buffer: Some(&buffer),
+            offset: 0,
+            index: 0,
+        };
+
+        // The fixed state of a stride of 12 draws the triangle.
+        assert_eq!(drawn(&fixed, vec![plain()]), every(green));
+        // The dynamic state at a bind's stride of 12 draws it the same.
+        assert_eq!(drawn(&dynamic, vec![strided(&[12])]), every(green));
+        let offset = RenderCmd::SetVertexBufferOffsetAttributeStride {
+            offset: 0,
+            stride: 12,
+            index: 0,
+        };
+        assert_eq!(drawn(&dynamic, vec![plain(), offset]), every(green));
+        // A plain bind gives it a stride of 0: three equal vertices, no pixel covered.
+        assert_eq!(drawn(&dynamic, vec![plain()]), every(red));
+        // The fixed state fetches at its own stride whatever the bind's.
+        assert_eq!(drawn(&fixed, vec![strided(&[24])]), every(green));
     }
 
     /// Render encoders clear, load and store their pass's attachment, draw through a pipeline
@@ -3092,6 +3198,7 @@ mod tests {
             heap_type: 0,
             options: vec![OptionSet::ResourceOptions(0)],
             pinned_gpu_address: None,
+            pin_block: None,
         });
         let heap = heap.expect("never a raise").heap.expect("a heap");
         // The Shared block the heap holds.
@@ -4294,6 +4401,9 @@ mod tests {
     /// `MTLIndirectCommandTypeDrawIndexed`.
     const DRAW_INDEXED: u64 = 2;
 
+    /// `MTLIndirectCommandTypeConcurrentDispatch`.
+    const CONCURRENT_DISPATCH: u64 = 1 << 5;
+
     /// A descriptor of indexed draws that inherit the pipeline state and bind `vertex` vertex
     /// buffers and one fragment buffer each.
     fn icb_desc(vertex: u64) -> IcbDesc {
@@ -4435,16 +4545,16 @@ mod tests {
     }
 
     /// Indirect command buffers are rt's (`super::super::icb`): a buffer of indexed draws alone,
-    /// or of plain draws alone, that inherit the pipeline state is made with Metal's answers, a
-    /// kernel encodes its commands
+    /// of plain draws alone, or of both, that inherit the pipeline state is made with Metal's
+    /// answers, a kernel encodes its commands
     /// through its `gpuResourceID`, and an execution of a range the CPU gives or a buffer holds
     /// draws those commands with the encoder's pipeline state, the last drawn on top; an empty
     /// range draws nothing. A blit's reset of a command leaves it drawing nothing until a kernel
     /// encodes it again, and an optimize and a synchronize record nothing. A range past the
     /// commands, a range buffer's offset off a multiple of 4 or without 8 bytes after it, and an
     /// execution with no pipeline state set or in a compute encoder are Metal's refusals; a state
-    /// made without `supportIndirectCommandBuffers` and a buffer of two draw kinds together, of
-    /// commands that set their own pipeline state, of 32 vertex buffers or of no commands are
+    /// made without `supportIndirectCommandBuffers` and a buffer of draws and dispatches together,
+    /// of commands that set their own pipeline state, of 32 vertex buffers or of no commands are
     /// rt's gaps;
     /// the CPU's encodes, reset and copies and a buffer of a resource index are unbuilt; each is
     /// counted and draws or makes nothing. On a device without
@@ -4484,16 +4594,22 @@ mod tests {
         let other = make(&icb_desc(1), 1).expect("a second buffer");
         assert!(other.unique_identifier() > icb.unique_identifier());
 
-        // Plain draws alone are made. Plain and indexed draws together, commands that set their
-        // own pipeline state, 32 vertex buffers and no commands: rt's gaps. A resource index:
-        // unbuilt.
+        // Plain draws alone are made, and so are plain and indexed draws together. Plain draws
+        // and dispatches together, commands that set their own pipeline state, 32 vertex buffers
+        // and no commands: rt's gaps. A resource index: unbuilt.
         let plain = IcbDesc {
             command_types: 1,
             ..icb_desc(1)
         };
         assert_eq!(make(&plain, 2).expect("a buffer of plain draws").size(), 2);
-        let drawing = IcbDesc {
+        let both = IcbDesc {
             command_types: 1 | DRAW_INDEXED,
+            ..icb_desc(1)
+        };
+        let both = make(&both, 2).expect("a buffer of plain and indexed draws");
+        assert_eq!(both.size(), 2);
+        let drawing = IcbDesc {
+            command_types: 1 | CONCURRENT_DISPATCH,
             ..icb_desc(1)
         };
         let own_states = IcbDesc {

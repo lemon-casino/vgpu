@@ -84,10 +84,13 @@ pub fn kvm_nested_vmx() -> bool {
 
 /// Where this CPU's standard XSAVE layout puts the AVX-512 state components 5, 6 and 7 (the
 /// opmask, ZMM_Hi256 and Hi16_ZMM), as CPUID leaf 0xD's sub-leaves report them, where the host's OS
-/// keeps them (XCR0 bits 5-7, which KVM offers its guests only where they are set); None where it
-/// does not, and on a host other than x86-64 Linux. Intel's CPUs put them at 1088, 1152 and 1664,
-/// AMD's Zen 4 at 832, 896 and 1408.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// keeps them (XCR0 bits 5-7, which KVM and WHPX offer their guests where they are set); None where
+/// it does not, and on a host other than x86-64 Linux or Windows. Intel's CPUs put them at 1088,
+/// 1152 and 1664, AMD's Zen 4 at 832, 896 and 1408.
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
     use std::arch::x86_64::{__cpuid_count, _xgetbv};
     // CPUID.1:ECX.OSXSAVE: the OS turned XSAVE on, so XGETBV reads XCR0.
@@ -100,8 +103,11 @@ pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
 }
 
 /// Where this CPU's standard XSAVE layout puts the AVX-512 state components; None on a host other
-/// than x86-64 Linux.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+/// than x86-64 Linux or Windows.
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+)))]
 pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
     None
 }
@@ -248,8 +254,34 @@ pub fn host_model_without_avx2() -> Option<HostModel> {
     model_without_avx2(&|f| f != "avx2" && cpuid_has(f))
 }
 
+/// The cryptographic features [`crate::vm::default_cpu_model`] leaves out, of those `has`
+/// reports, in a fixed order. None adds XSAVE state: SHA-NI works on the XMM registers, and the
+/// VEX forms of VAES and VPCLMULQDQ on YMM, which AVX's state holds. VAES and VPCLMULQDQ are the
+/// wide forms of AES-NI's and PCLMULQDQ's instructions, so each is taken only with its base
+/// instruction and AVX: the model asks those of every host, and `check` takes from the guest
+/// whichever the host lacks, so a guest never sees VAES or VPCLMULQDQ without them.
+pub fn crypto_features(has: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if has("sha-ni") {
+        out.push("sha-ni");
+    }
+    if has("vaes") && has("aes") && has("avx") {
+        out.push("vaes");
+    }
+    if has("vpclmulqdq") && has("pclmulqdq") && has("avx") {
+        out.push("vpclmulqdq");
+    }
+    out
+}
+
+/// [`crypto_features`] of this host's CPU, by CPUID; empty on hosts other than x86-64 or
+/// without those extensions.
+pub fn host_crypto_features() -> Vec<&'static str> {
+    crypto_features(&cpuid_has)
+}
+
 /// Whether CPUID gives this host's CPU `feature`, by QEMU's name: one of those
-/// [`model_without_avx2`] asks of a host; false for another.
+/// [`model_without_avx2`] or [`host_crypto_features`] asks of a host; false for another.
 #[cfg(target_arch = "x86_64")]
 fn cpuid_has(feature: &str) -> bool {
     use std::arch::x86_64::{__cpuid, __cpuid_count};
@@ -278,6 +310,9 @@ fn cpuid_has(feature: &str) -> bool {
         "rdseed" => (7, 0, 1, 18),
         "adx" => (7, 0, 1, 19),
         "smap" => (7, 0, 1, 20),
+        "sha-ni" => (7, 0, 1, 29),
+        "vaes" => (7, 0, 2, 9),
+        "vpclmulqdq" => (7, 0, 2, 10),
         "spec-ctrl" => (7, 0, 3, 26),
         "arat" => (6, 0, 0, 2),
         "xsaveopt" => (0xd, 1, 0, 0),
@@ -660,6 +695,80 @@ pub(crate) mod tests {
         assert_eq!(drop(&nehalem), "+avx,+aes,+xsave,+xsaveopt");
         let haswell = [&ivy_ep[..], &["avx2", "fma", "bmi1", "bmi2", "movbe"]].concat();
         assert_eq!(model_without_avx2(&|f| haswell.contains(&f)), None);
+    }
+
+    #[test]
+    fn crypto_features_follow_host_cpuid_and_prerequisites() {
+        let pick = |has: &[&str]| crypto_features(&|f| has.contains(&f));
+        assert!(pick(&[]).is_empty());
+        assert!(pick(&["avx", "aes", "pclmulqdq"]).is_empty());
+        assert_eq!(pick(&["sha-ni"]), ["sha-ni"]);
+        assert_eq!(
+            pick(&["avx", "aes", "pclmulqdq", "sha-ni", "vaes", "vpclmulqdq"]),
+            ["sha-ni", "vaes", "vpclmulqdq"]
+        );
+        assert!(pick(&["vaes", "aes"]).is_empty());
+        assert!(pick(&["vaes", "avx"]).is_empty());
+        assert!(pick(&["vpclmulqdq", "pclmulqdq"]).is_empty());
+        assert!(pick(&["vpclmulqdq", "avx"]).is_empty());
+
+        // The live answer is the host CPU's: on x86-64 the features std's own CPUID detection
+        // finds (which names SHA-NI `sha`), with the same prerequisites, so a bit missed or added
+        // fails here; on another host, none.
+        let live = host_crypto_features();
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::is_x86_feature_detected;
+            let mut cpuid = Vec::new();
+            if is_x86_feature_detected!("sha") {
+                cpuid.push("sha-ni");
+            }
+            if is_x86_feature_detected!("vaes")
+                && is_x86_feature_detected!("aes")
+                && is_x86_feature_detected!("avx")
+            {
+                cpuid.push("vaes");
+            }
+            if is_x86_feature_detected!("vpclmulqdq")
+                && is_x86_feature_detected!("pclmulqdq")
+                && is_x86_feature_detected!("avx")
+            {
+                cpuid.push("vpclmulqdq");
+            }
+            assert_eq!(live, cpuid);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(live.is_empty());
+    }
+
+    /// This host's AVX-512 state offsets: none where its XCR0 lacks bits 5 to 7 or the host is
+    /// not x86-64 Linux or Windows, and where it has them, the opmask's, ZMM_Hi256's and
+    /// Hi16_ZMM's, each past the one before, as both Intel's layout and Zen 4's put them.
+    #[test]
+    fn avx512_state_offsets_ascend_where_xcr0_has_them_and_are_none_elsewhere() {
+        let live = avx512_xstate_offsets();
+        #[cfg(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        ))]
+        {
+            use std::arch::x86_64::{__cpuid_count, _xgetbv};
+            let osxsave = __cpuid_count(1, 0).ecx & (1 << 27) != 0;
+            // SAFETY: XGETBV is valid when OSXSAVE is set.
+            let xcr0_has_them = osxsave && (unsafe { _xgetbv(0) } & 0xe0 == 0xe0);
+            match live {
+                Some(o) => {
+                    assert!(xcr0_has_them, "{o:?}");
+                    assert!(0 < o[0] && o[0] < o[1] && o[1] < o[2], "{o:?}");
+                }
+                None => assert!(!xcr0_has_them),
+            }
+        }
+        #[cfg(not(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        )))]
+        assert_eq!(live, None);
     }
 
     /// Runs `f` with [`cpu_brand`] answering `brand` on this thread.

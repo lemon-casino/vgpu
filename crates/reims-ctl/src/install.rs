@@ -291,32 +291,70 @@ pub fn has_device(qemu: &Path, name: &'static str) -> Option<bool> {
     has
 }
 
-/// What `qemu -device qemu64-x86_64-cpu,help` listed, by binary and property.
-type CpuProbes = HashMap<(PathBuf, &'static str), Option<bool>>;
-
 /// Whether `qemu`'s x86-64 CPUs have the property `name`, which `-device qemu64-x86_64-cpu,help`
-/// lists (every x86-64 CPU model has the same properties), cached per binary; None where QEMU does
-/// not run. A QEMU ends at its start on a `-cpu` property it does not know.
-pub fn cpu_has_property(qemu: &Path, name: &'static str) -> Option<bool> {
-    static CACHE: OnceLock<Mutex<CpuProbes>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let key = (qemu.to_path_buf(), name);
-    if let Some(v) = cache.lock().unwrap().get(&key) {
-        return *v;
-    }
-    let has = std::process::Command::new(qemu)
-        .args(["-device", "qemu64-x86_64-cpu,help"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| lists_property(&String::from_utf8_lossy(&o.stdout), name));
-    cache.lock().unwrap().insert(key, has);
-    has
+/// lists (every x86-64 CPU model has the same properties); None where QEMU does not run. A QEMU
+/// ends at its start on a `-cpu` property it does not know.
+pub fn cpu_has_property(qemu: &Path, name: &str) -> Option<bool> {
+    help_lists(qemu, "-device", "qemu64-x86_64-cpu", name)
 }
 
-/// Whether `-device TYPE,help`'s output lists the property `name`, on a line `  name=<type>`.
+/// Whether `qemu`'s object type `typename` has the property `name`, which `-object TYPE,help`
+/// lists: `whpx-accel`'s are the WHPX accelerator's, which `-accel whpx,NAME=VALUE` sets; None where
+/// QEMU does not run or has no such type. A QEMU ends at its start on an accelerator property it
+/// does not know.
+///
+/// A process asks once per type ([`help_lists`]), so a VM's start pays one more start of QEMU.
+/// Measured on the Windows host (an i7-8700B, 2026-12-07): `-object whpx-accel,help` took 140 ms
+/// (median of 15), and `reims-ctl command` 756 ms with `whpx-accel`'s probe against 625 ms without
+/// it (medians of 11, debug builds), 131 ms more.
+pub fn object_has_property(qemu: &Path, typename: &'static str, name: &str) -> Option<bool> {
+    help_lists(qemu, "-object", typename, name)
+}
+
+/// What `qemu OPTION TYPE,help` printed, by binary, its modification time, the option and the
+/// type; None where QEMU did not run or ended with an error.
+type HelpProbes = HashMap<
+    (
+        PathBuf,
+        Option<std::time::SystemTime>,
+        &'static str,
+        &'static str,
+    ),
+    Option<String>,
+>;
+
+/// Whether `qemu OPTION TYPE,help` lists the property `name` ([`lists_property`]): the
+/// properties QEMU's `-device` and `-object` print for a type. QEMU runs once per binary, its
+/// modification time (an update replaces it), option and type in a process, which asks about
+/// several properties of one type and starts several VMs; None where it does not run.
+fn help_lists(
+    qemu: &Path,
+    option: &'static str,
+    typename: &'static str,
+    name: &str,
+) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<HelpProbes>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mtime = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
+    let key = (qemu.to_path_buf(), mtime, option, typename);
+    let cached = cache.lock().unwrap().get(&key).cloned();
+    let out = cached.unwrap_or_else(|| {
+        let out = std::process::Command::new(qemu)
+            .args([option, &format!("{typename},help")])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        cache.lock().unwrap().insert(key, out.clone());
+        out
+    });
+    out.map(|o| lists_property(&o, name))
+}
+
+/// Whether `-device TYPE,help` or `-object TYPE,help`'s output lists the property `name`, on a line
+/// `  name=<type>`.
 fn lists_property(out: &str, name: &str) -> bool {
     out.lines().any(|l| {
         l.trim_start()
@@ -537,6 +575,38 @@ mod tests {
         assert!(!lists_property(none, "x-avx512-xstate"));
     }
 
+    /// An accelerator's property is found by its whole name in `-object whpx-accel,help`'s lines,
+    /// which QEMU writes as it writes a device's, and not by a name it starts or ends. The lines
+    /// are reims-vgpu's QEMU's on a Windows host, as it printed them.
+    #[test]
+    fn an_accelerator_property_is_listed_by_its_whole_name() {
+        let out = "whpx-accel options:\n  \
+                   hyperv=<OnOffAuto>     - Configure Hyper-V enlightenments\n  \
+                   ignore-unknown-msr=<OnOffAuto> - Configure unknown MSR behavior\n  \
+                   intercept-msr-gp=<OnOffAuto> - Intercept #GP to log erroring MSR accesses.\n  \
+                   kernel-irqchip=<on|off|split> - Configure WHPX in-kernel irqchip\n  \
+                   nested-virt=<OnOffAuto> - Enable nested virtualization in WHPX partition\n  \
+                   ssd=<OnOffAuto>        - Separate security domain\n";
+        assert!(lists_property(out, "nested-virt"));
+        assert!(lists_property(out, "ssd"));
+        assert!(!lists_property(out, "nested"));
+        assert!(!lists_property(out, "virt"));
+        assert!(!lists_property(out, "ssd-off"));
+    }
+
+    /// A QEMU that does not run, or that refuses the probe's options, has neither a CPU property
+    /// nor an accelerator's: this test binary stands for one that refuses them, as libtest ends on
+    /// an option it does not know.
+    #[test]
+    fn a_qemu_that_refuses_the_probe_has_no_property() {
+        let missing = std::env::temp_dir().join("reims-ctl-no-such-qemu-object");
+        let refuses = std::env::current_exe().unwrap();
+        for qemu in [&missing, &refuses] {
+            assert_eq!(object_has_property(qemu, "whpx-accel", "nested-virt"), None);
+            assert_eq!(cpu_has_property(qemu, "x-avx512-xstate"), None);
+        }
+    }
+
     /// A QEMU that does not run, or that refuses the probe's options, takes neither `memory_type`
     /// nor `error_correction`: this test binary stands for one that refuses them, as libtest ends
     /// on an option it does not know.
@@ -698,7 +768,7 @@ mod tests {
             .iter()
             .map(|f| script_function(&text, f))
             .collect();
-        let root = std::env::temp_dir().join(format!("reims-ctl-prune-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("reims-ctl-prune-win-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let qemu = root.join("qemu");
         let builds = [
@@ -1256,6 +1326,94 @@ mod tests {
         assert_eq!(
             note(true, &[], "/c/Users/u/.cargo/bin/reims-ctl.exe", start),
             (format!("{window}  reims-ctl doctor\n"), String::new())
+        );
+    }
+
+    /// The installer's pacman on Windows (`pacman_tries`): an install that fails is run again,
+    /// after 5 seconds, up to three tries in all, each failed try saying so on a line of its own
+    /// after pacman's; the third try's failure stops the script with pacman's exit status. Here
+    /// a stand-in pacman, first on PATH, fails its first runs with exit 7, and `sleep` says
+    /// what it was asked to wait instead of waiting.
+    #[test]
+    fn the_installers_pacman_tries_three_times_and_stops_on_the_third_failure() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let function = script_function(&text, "pacman_tries");
+        // The install of git where pacman fails its first `fails` runs: the exit code, standard
+        // output and standard error. The stand-in writes each run's arguments to `runs`, which
+        // the script prints as it exits; it refuses to start with any other pacman first on PATH.
+        let install = |fails: u32| {
+            let script = r#"set -euo pipefail
+red= off=
+warn() { printf 'warning: %s\n' "$*" >&2; }
+sleep() { echo "sleep $*"; }
+d=$(mktemp -d)
+: > "$d/runs"
+trap 'sed "s/^/pacman ran: /" "$d/runs"; rm -rf "$d"' EXIT
+cat > "$d/pacman" <<EOF
+#!/bin/sh
+echo "\$*" >> "$d/runs"
+[ \$((\$(wc -l < "$d/runs"))) -gt FAILS ] && exit 0
+echo "error: failed to commit transaction (unexpected error)" >&2
+exit 7
+EOF
+chmod +x "$d/pacman"
+PATH="$d:$PATH"
+[ "$(command -v pacman)" = "$d/pacman" ] ||
+  { echo "the stand-in pacman is not first on PATH" >&2; exit 99; }
+FUNCTION
+pacman_tries -S --needed --noconfirm git
+echo installed
+"#
+            .replace("FAILS", &fails.to_string())
+            .replace("FUNCTION\n", &function);
+            let mut bash = bash();
+            bash.arg("-s")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                // On Windows, MSYS2's bash, as the installer runs in.
+                .env("MSYSTEM", "CLANG64")
+                .env("CHERE_INVOKING", "1");
+            let mut child = bash.spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        let ran = |n: usize| "pacman ran: -S --needed --noconfirm git\n".repeat(n);
+        let pacmans = "error: failed to commit transaction (unexpected error)\n";
+        let again = |n: u32| {
+            let w = format!("pacman failed (try {n} of 3, exit 7): trying again in 5 seconds");
+            format!("{pacmans}warning: {w}\n")
+        };
+        assert_eq!(
+            install(0),
+            (Some(0), format!("installed\n{}", ran(1)), String::new())
+        );
+        assert_eq!(
+            install(2),
+            (
+                Some(0),
+                format!("sleep 5\nsleep 5\ninstalled\n{}", ran(3)),
+                again(1) + &again(2)
+            )
+        );
+        assert_eq!(
+            install(3),
+            (
+                Some(7),
+                format!("sleep 5\nsleep 5\n{}", ran(3)),
+                again(1)
+                    + &again(2)
+                    + pacmans
+                    + "error: pacman failed (try 3 of 3, exit 7): stopping\n"
+            )
         );
     }
 

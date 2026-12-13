@@ -238,10 +238,13 @@ Stages:
    `gpuResourceID`, and the host pins them in metal2vulkan's own Metal
    address space. Creating a buffer then needs no round trip, and argument
    buffers need no patching. A pin lies where the guest picked it while a
-   block the host knows holds its range; one no known block holds is made at
-   the driver's own device address, which the guest's GPU work then sees in
-   place of its pick, counted (`reims-vgpu-vulkan`'s `rt_platform::buffer`,
-   "A pinned address").
+   block the host knows holds its range and is the process's own: a Private
+   block the process took, which the host names to the platform, or the block
+   whose mapping holds a no-copy buffer's bytes. Any other is made at the
+   driver's own device address, which the guest's GPU work then sees in place
+   of its pick, counted, so no process's object is a range of another's
+   block, whatever address it picked (`reims-vgpu-vulkan`'s
+   `rt_platform::buffer`, "A pinned address").
 7. **Contexts.** Every guest process that opens the device is a context, with
    its own resources, queues, and slices of the address and ID spaces.
    Sharing across contexts (IOSurfaces, shared events, shared textures) is
@@ -1018,9 +1021,10 @@ Stages:
       views are then mapped from their files, a mapping a run
       (`views_need_files`; NVIDIA's driver). On a device that imports the
       view's dma-buf, RADV and Intel's ANV from metal2vulkan d122da6ae3, a view one
-      udmabuf holds, within 1,024 runs and 64 MiB at its stock limits, takes
-      one mapping): past that room the view's buffers would be copied rather
-      than imported. Such a cache's copies
+      udmabuf holds, within 1,024 runs (and 64 MiB on Linux 7.2, no byte
+      limit from 7.3) at its defaults, takes one mapping): past that room
+      the view's buffers would be copied rather than imported. Such a
+      cache's copies
       into the pages copy the surface's texels alone, each plane's rows from
       the layout the ask gave, so the bytes between rows stay as the guest's
       CPU wrote them, whatever a render over the cache leaves in its own
@@ -3459,21 +3463,70 @@ four threads, at most 256 jobs waiting), under its block's key, and the
 block's later jobs from the surface worker run behind it there: an OpenCL
 benchmark's boot on an RTX 3090 made views in up to 351 ms each, and other
 blocks' `SURFACE_PAGES` waited for a surface worker's thread behind them,
-their answers up to 133 ms. No job waits for a job of another key, so jobs
-waiting for a thread never wait for each other: a `BUFFER_OVER_PAGES` waits
-only for its own block's `SURFACE_PAGES`, done before it, and a
-`SURFACE_PAGES` for nothing, as a debug build checks; a surface worker's job
-may wait for room on the views worker, whose jobs wait for nothing of the
-surface worker's. What the guest can tell apart from one thread: two
-`BUFFER_OVER_PAGES` of one process on different blocks are made in either
-order, which no answer orders, and the process's later messages wait for
-both. Tested by
+their answers up to 133 ms. The let-go of a released block's views, of the
+views the cache's age lets go of, of a buffer over a view at its destroy and
+of a view's mapping is made on a worker of its own as well, the views' let-go
+worker (`reims-vgpu.graphics-views-let-go-<i>`, four threads), under the
+block's key, so a block's buffers go before its release's views: each may free
+a view's import and unmap its runs, a guest that releases a pass's blocks
+hands over a burst of them at once, and on the surface worker's threads other
+blocks' `SURFACE_PAGES` waited behind such bursts, their answers up to 98 ms
+on an Iris Xe under a compute benchmark. At most 256 of its jobs, holding
+views of at most 1 GiB of guest pages, the most the cache of views keeps, wait
+or run at once. A block's release on ring 0 that would pass that, or finds a
+release deferred before it, is deferred there and ring 0 goes on to its later
+messages: the deferred releases are handed over in the order they came as jobs
+let go, each one's answer held until its let-go, counted by the bound they met
+(`views-let-go-deferred-jobs`, `views-let-go-deferred-bytes`), with the
+longest a release's answer waited for its let-go
+(`views-let-go-answer-held-most-ns`) and the most held, the deferred releases'
+views included (`views-let-go-held-most-kib`). The guest bounds them: the kext
+keeps at most 256 releases unanswered, so a guest that releases without limit
+while the worker is stalled has its answers held. The age's look, on its own
+thread, hands the cache's views it lets go of over in pieces instead, at most
+32 views and 128 MiB each, an eighth of the bound, each taken out of the cache
+only as it goes: before each piece it waits until the piece before it and the
+teardowns that piece handed over are gone, and until the piece and a teardown
+a view fit within the bound beside what is held, with no release deferred
+(`views-let-go-bound-waits-jobs`, `views-let-go-bound-waits-bytes` count the
+waits at the bound). So the host's age puts one piece in flight at most and
+never fills the bound a guest's release meets by itself; the views not yet
+handed over wait in the cache. Nothing on ring 0's thread waits for the
+worker. A mapping's teardown never waits
+there, as it is handed over where a view's last hold goes, inside a release of
+the platform's or on the worker's own threads: one a view, of at most the
+kext's 16,384 blocks and the cache's views within its bound (1 GiB of guest
+pages), the age's a piece at a time, and on Linux within the views' mappings
+budget. Nor does a destroy's buffer, which holds no view's bytes of
+its own. The one order this moves: a `SURFACE_PAGES` of another block no
+longer waits behind a release's let-go, nor for ring 0 to hand a release over,
+so a new view may be mapped beside an old view of the same pages waiting to
+go, or deferred, and on Linux within the budget, which counts both. A
+`SURFACE_PAGES` of the released block itself still comes after its let-go,
+deferred or not: the release's views leave the tables under the views' lock
+before the hand-over, the release's answer waits for the let-go, and the kext
+gives the block back only at the answer. No job waits for a job of
+another key, so jobs waiting for a thread never wait for each other: a
+`BUFFER_OVER_PAGES` waits only for its own block's `SURFACE_PAGES`, done
+before it, and a `SURFACE_PAGES` for nothing, as a debug build checks; a
+surface worker's job may wait for room on the views worker, whose jobs wait
+for nothing of the surface worker's; and no worker's job waits for room on the
+views' let-go worker, whose jobs wait for nothing, as a debug build checks.
+What the guest can tell apart from one thread: two `BUFFER_OVER_PAGES` of one
+process on different blocks are made in either order, which no answer orders,
+and the process's later messages wait for both. Tested by
 `a_key_whose_job_hangs_holds_no_other_keys_jobs`,
 `a_key_waits_for_a_free_thread_once_every_thread_is_busy`,
 `each_keys_jobs_run_one_at_a_time_in_handed_order`,
 `an_idle_thread_ends_after_keep`,
 `jobs_after_a_burst_go_to_the_thread_that_went_idle_last`,
 `a_bounded_worker_s_hand_over_waits_for_room`,
+`a_pages_job_handed_over_during_a_let_go_burst_does_not_wait_for_it`,
+`at_the_let_go_bound_a_release_is_deferred_and_later_messages_are_carried_out`,
+`a_release_past_the_bound_is_deferred_and_its_answer_held_until_room`,
+`views_past_the_cap_are_deferred_and_one_past_it_alone_is_taken`,
+`past_the_bound_releases_are_deferred_and_teardowns_still_go`,
+`the_age_past_the_bound_waits_behind_the_deferred_releases`,
 `a_job_behind_a_key_runs_after_its_jobs_or_here_where_it_has_none`,
 `a_pages_block_s_answer_waits_for_no_other_block_s_view`,
 `a_reset_ends_pages_views_made_after_their_answers_cleanly` and
@@ -4044,18 +4097,21 @@ sampled through a texture over its pixels in the pages' import below, in
 place. A mode whose height is less than two rows from the window's ratio fills
 the window, and the pointer maps through the image as at any mode
 (`reims-vgpu`'s `graphics/sink.rs`, "Sizes"; the window crate's `geometry`).
-At the first mode the draw is the copy it was. The host presents the
-scanout buffer to the display's window at each refresh while the window shows
-no presented surface, with no dirty log: the scanout shows only at boot and in
-recovery, where its full cost is paid for the simpler design (owner,
-2026-11-07). The GPU reads the buffer in place: the host
+At the first mode the draw is the copy it was. While the window shows no
+presented surface, the host presents the scanout buffer to the display's
+window at a refresh only where its dirty log of the scanout's pages says the
+guest wrote them since the refresh before (`scanout_written`, docs/api.md,
+"The scanout's watch"), and at every refresh on a host that cannot tell; an
+accelerated desktop keeps no log (owner, 2026-12-09). The GPU reads the buffer
+in place: the host
 pages under the scanout are imported at its first draw, and again only when
 the guest moves the scanout or changes its size, so no copy is made on the way
 to the window, and no other page of the region is pinned for it. While vblank is
 enabled, the host sends `VBLANK` at each refresh of the window's screen. A
 `VBLANK` the control completion ring has no room for is dropped, and the next
-carries the count; the host counts each dropped one (`vblank-dropped`), each
-spell of that ring with no room (`control-ring-full`), and each post onto it
+carries the count, which numbers the ticks of the display's grid ("Refresh
+times"); the host counts each dropped one (`vblank-dropped`), each spell of that
+ring with no room (`control-ring-full`), and each post onto it
 that waited for room (`control-ring-post-waited`) in its degradation counts,
 and logs the first of each kind. An answer the host gives off the control
 thread waits for no room on it: a present's at its refresh, a close's or a
@@ -4169,9 +4225,20 @@ is set, for a WindowServer that reads it mid-change
 device no longer shows it.
 
 **Refresh times.** The host stamps each `VBLANK` with its refresh's time on
-the display's grid, a period after the one before, on its monotonic clock. That
-clock runs at the counter's own rate, as the guest's does (an x86-64 guest's
-`mach_absolute_time` counts its TSC, an arm64 guest's counter is the host's):
+the display's grid, a period after the one before, on its monotonic clock, and
+its count numbers the grid's ticks. Where the host's refresh thread is held past
+a tick, its next refresh comes at the grid's last tick before the thread woke,
+with no burst of the ticks it passed, and the count moves on by each of them
+(`Shared::refresh_ticks` in `reims-vgpu-graphics`). The count moves at
+every refresh, `VBLANK` on or off, and the next `VBLANK` carries the count of
+one dropped for want of room. It stands while an unplugged display's refreshes
+wait for its wake, after which the display's grid starts again, and while the
+device is quiesced for a save, which raises no `VBLANK`. Between those, two
+`VBLANK`s at one rate lie as many periods apart as their counts, and the kext
+takes the display's period from the two (`RgfxVblankClock.hpp`). The host's
+monotonic clock runs at the counter's own rate, as the guest's does (an x86-64
+guest's `mach_absolute_time` counts its TSC, an arm64 guest's counter is the
+host's):
 `CLOCK_MONOTONIC_RAW` on Linux and macOS, whose `CLOCK_MONOTONIC` NTP
 disciplines (+45.1 ppm on one Ryzen 7 7840HS host, -30.1 ppm on another,
 +3.9 ppm on the M3 Max, measured 2026-11-15), and the performance counter on
@@ -4497,7 +4564,7 @@ display has its own:
   `DISPLAY_CHANGED` of display i. Without windows every display offers
   1920 × 1080 at 60 Hz first;
 - **`VBLANK`s**, while the guest has them on for it, at each refresh of its
-  window's screen, or at the rate the guest set for it (`SET_DISPLAY_RATE`), stamped on a grid of its own and counted from 0 at a reset;
+  window's screen, or at the rate the guest set for it (`SET_DISPLAY_RATE`), stamped on a grid of its own, their count numbering its ticks from 0 at a reset ("Refresh times");
   one dropped for want of room counts as `vblank-dropped`, as now;
 - **presents and colour**: `PRESENT_SURFACE` and `DISPLAY_COLOR` of display i
   show and colour display i alone, and a present is answered at the refresh of
@@ -5529,7 +5596,18 @@ entry of it is nil; a render pass with it as
 an attachment, and a video encoder of its session, are skipped whole; a wait
 for it as an event is dropped, and a signal of it as a shared event still
 reaches the guest's value; a create over it stands refused in turn. The
-buffer then completes as it would have. So does a buffer with a pass the
+rest of the buffer runs, its signals of events among them, and where the
+platform completes it with no error of its own, its `CB_COMPLETE` tells the
+guest it named a refused object, as Metal tells an app of a buffer that
+referenced an invalid resource: `RGFX_CB_INTERNAL` with
+`MTLCommandBufferErrorOutOfMemory` (8) where an object it named was refused for
+memory (the platform's device or host memory ran out, or it refused an import
+of the guest's memory), else `RGFX_CB_INVALID_RESOURCE` with 9. Any op that
+names one counts, a binding no draw reads among them; an execute of an indirect
+command buffer's commands counts where a command in its range was dropped so. A
+platform error stands over it. The guest's bundle notes the buffer's signals of
+plain events at such a completion, as at an `OK` one, so a later buffer that
+waits for one is not held. A buffer with a pass the
 platform makes no encoder of (on the Vulkan platform, a pass its runtime
 refuses, as a resolve it builds none of, which it counts): the pass is skipped
 whole, its ops dropped up to its end, as a Metal app's sends to a nil encoder
@@ -5786,9 +5864,12 @@ thread waits on the answer: the process's free returns at once, and the
 release worker posts and retires releases as their answers come. A pages
 block's answer also waits for the host to forget its view's import as a block
 the platform knows (metal2vulkan-runtime's), and to let go of the view where it
-keeps none: the host keeps a view of at most 32 MiB with its import for a later
-block over the same pages, as it keeps an IOSurface's, and knows the import
-again only as such a block takes it. So after the answer no pin resolves in the
+keeps none: the host keeps a view of at most 1 GiB for a later block over the
+same pages, as it keeps an IOSurface's. It keeps the view's import only while
+the view is among the latest 96 that no block holds (`KEPT_IMPORTS`); past
+those the view keeps its mapping alone, and a block that takes it makes a new
+import, at a new GPU address. The host knows a kept import again only as such a
+block takes it. So after the answer no pin resolves in the
 import, no buffer the host makes lies over the pages, and the command buffers
 that used them have finished. A kept import still maps the pages until the
 host lets the view go (at most 10 s after its last block's release, plus two of
@@ -5826,9 +5907,9 @@ answer in time does. A close never answered, or refused, keeps it for good.
 guest picks, unique per device; the host keeps an `ObjId` → `Platform` handle
 table (handles are refcounted in core, `clone_ref`/`Drop`). The guest also
 picks buffer/texture/heap GPU addresses and resource IDs, and the host pins
-them where a block it knows holds the range; a pin no known block holds is made
-at the driver's device address, counted (section "Addresses and IDs", above). A
-destroy carries the `ObjId` alone; the host drops its handle.
+them where a block of the process's own that it knows holds the range; any other
+pin is made at the driver's device address, counted (section "Addresses and
+IDs", above). A destroy carries the `ObjId` alone; the host drops its handle.
 
 **Rings.** Ring 0 stays the control ring: the framebuffer kext's stage-2
 display commands, and the device-level object lifecycle below, which the
@@ -6277,8 +6358,8 @@ reads it once.
   its own process's kept and cached slabs and asks again (above, "Where no
   source has memory for a new slab"),
   never another's, so where the pool is full (its range holds as many bytes
-  as the host GPU's memory heaps, docs/qemu.md "The guest's Shared pool", and
-  the host's memory backs it) another process's take may be refused for up
+  as the host GPU's memory heaps, at most the guest's RAM, docs/qemu.md "The
+  guest's Shared pool", and the host's memory backs it) another process's take may be refused for up
   to 2 s where it would have found a block. Without them, a process that makes a
   buffer and frees it again and again in an otherwise empty class takes a
   block, makes a heap over it and gives the block back for each buffer, and
@@ -6338,7 +6419,7 @@ its kext sets that bit and the device took the feature.
   goes back with its pick. Every call into the
   kext first posts the destroys the control ring holds, so the last object's
   destroy goes first. The kext posts `PRIVATE_GIVE` and returns. The host
-  refuses it while an object it holds still lies in the block, answers
+  refuses it while an object of the context's still lies in the block, answers
   `NOT_FOUND` for a block the context does not hold, and otherwise lets the
   block go once every command buffer the host has begun for the context has
   finished. A command buffer posted on a ring and not yet begun is not waited
@@ -6526,10 +6607,17 @@ Where the host's GPU cannot import the pages as they are, the rt platform
 copies an unchanging block's pages into its copy once, as the view is made,
 and never compares them: it writes the whole copy again from the pages only at
 the completion of a command buffer that can write it, which drops the GPU's
-writes (`crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`). A copy of any
-other read-only block has no base either: the whole of its pages is written
-into it at each commit that uses it, with no compare, which drops the GPU's
-writes there.
+writes (`crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`), whatever bytes
+its uses reach. A copy of any other read-only block has no base either, and is
+written from its pages with no compare: whole at a commit whose uses can write
+it, at each commit that uses it while such a command buffer is in flight, and
+at the first one after the last of them completed; at any other commit, only
+the 4 KiB chunks its uses reach (`copied.rs`, "Writes dropped" and "By the
+bytes each use reaches"): the bytes a blit reads, every byte of a buffer read
+as indices, indirect arguments or tessellation factors or declared for reading
+alone, and the bytes a texture over a buffer lies over where nothing writes
+it. Either way the GPU's writes there are dropped: the chunks a command buffer
+reaches hold the pages' bytes.
 
 Memory that is neither takes a read-only block, as before, with why not in
 `PagesBlock`'s third input from bit 8 (`kRgfxPagesWhyShift`), which the kext
@@ -6610,7 +6698,10 @@ device took the feature.
   would lie had the answer carried the address: what `gpuAddress` answers is
   unchanged. The bundle learns the address only where the process asks for it,
   with `PAGES_BUFFER_ADDRESS` (ring 0, `0x23d`), answered by an
-  `RgfxPagesAnswer` once the buffer is made. A host offers the bit only where
+  `RgfxPagesAnswer` once the buffer is made. The same ask answers a
+  `BUFFER_OVER_HOST_MEMORY` buffer of the sender's, `REFUSED` where the host
+  refused its create: the bundle asks it of its copy reserve alone
+  ("Managed storage"). A host offers the bit only where
   its platform imports the views as blocks it knows (`ViewImports`), so the
   Vulkan platform's guests see `IMPORT_ADDRESSES` alone, as before.
 
@@ -6761,13 +6852,23 @@ An escaped buffer over pages the process maps read-only lies over a copy of
 its pages on Linux and Windows, and the GPU may then read the copy through
 memory, with no binding naming it, after the CPU changed the pages. Metal
 requires such a reach to be made resident by the encoder (`useResource:usage:`),
-which names the buffer as a use, and the Vulkan platform's runtime brings every
-copy a command buffer's uses name up to date at its commit, and every copy where
-its work may reach memory no use names. So the host adds nothing to the commit:
-it keeps each process's count of its live escaped copies and counts each command
-buffer begun of a process that holds one (`escaped-copy-commits`). A test holds
-the runtime's copy in: a kernel that reads such a copy only through its address,
-made resident, reads the CPU's new bytes.
+which names the buffer as a use, and the Vulkan platform brings every copy a
+command buffer's uses name up to date at its commit. It also brings up to date
+each of the process's escaped copies at each commit whose commands may reach
+memory no binding names (metal2vulkan-runtime's `reads_unbound` and
+`writes_unbound`): as a read where they may only read such memory, as a write,
+its GPU writes merged back or dropped, where they may write it, and declared to
+the runtime either way, so it flushes the copy's block where the device's
+Shared memory is not host-coherent. A commit whose commands reach their
+bound slots alone syncs none of them (the Vulkan crate's
+`rt_platform/copied.rs`, "And for every command buffer of its process once it
+escaped" and "Declared to rt"). The host keeps each process's count of its
+live escaped copies and counts each command buffer begun of a process that
+holds one (`escaped-copy-commits`). The Vulkan crate's tests hold the gate
+(`an_escaped_copy_no_encoder_names_is_synced_at_its_process_s_commits_on_vulkan`
+and `an_escaped_copy_is_declared_to_rt_at_the_commit_that_syncs_it_on_vulkan`):
+a plain blit syncs none, a kernel that may only read through an address syncs
+them as reads, and a pass that may write through one syncs them both ways.
 
 **Each pages block's view is one import.** The host imports each pages block's
 view once, as a buffer over the whole view that the block's `BUFFER_OVER_PAGES`
@@ -6855,7 +6956,29 @@ lies in the region.
   staging blit a Shared texture's calls wait for, which sees the GPU's writes
   with no synchronize, as the Intel 630's and the M3's Managed textures do
   (dgpu-oracle.md Q2). A depth or stencil texture in Managed storage ends the
-  process first, as on both x86 oracles.
+  process first, as on both x86 oracles; an Apple GPU's rules make it, and
+  it keeps no copy either. The format and shape decide, before any memory
+  is asked for: a Managed texture whose format a copy holds is made with
+  its copy or not at all (`newTextureWithDescriptor:` answers nil, which
+  Metal's header allows), never without the copy because the Shared pool
+  refused one (`+[RgfxTexture textureWithManagedDescriptor:...]`).
+- **A full Shared pool drops no upload.** A CPU copy through the staging
+  blit (a Shared texture's, a texture over a buffer past its length, a
+  tiled texture's other levels) whose staging buffer the pool refuses goes
+  through the device's copy reserve instead, in slices: 64 KiB of a block
+  of the device region and a Shared buffer over it at the host's own
+  address, made as the device starts (`RgfxCopyReserve`, `RgfxUploads.h`),
+  so the copy takes no memory. Each slice is the most whole rows of blocks
+  the reserve holds, or whole blocks of a row wider than it, one blit the
+  call waits for before the next. The device asks the reserve's address
+  with `PAGES_BUFFER_ADDRESS`, whose `REFUSED` tells it the host refused
+  the buffer, whose uses it would drop ("Guest input the host refuses"):
+  refused at the start, it is logged once and made again by the first copy
+  that needs it; refused there too, the process ends with one line naming
+  both refusals and the pool's bytes the process holds, where a Mac under
+  that pressure would page. The reserve costs each process 64 KiB of the
+  region's room, one import of the host's and one object id, and none of
+  its GPU addresses.
 - Until the device's identity answers carry `hasUnifiedMemory`, the host takes
   a texture's two copies on every GPU, which hold Metal's contract on any of
   them.
@@ -7596,14 +7719,17 @@ committed in. The bundle names the order instead, as it posts each buffer:
   and not the session (video/devices.md, "The work starts at once"); an encode
   waits so for its source's writers alone.
 - What will not signal is signalled for it: a buffer stood in for signals from
-  its stand-in, and one with no stand-in from a command buffer of its own on its
-  queue. Where the queue makes no command buffer (the platform out of memory),
-  the host sets the timeline on the CPU, once it has reached what the queue's
-  command buffers committed before signal, so no signal comes before the
-  queue's earlier work. A queue's destroy, or its context's close, signals the
-  last value a buffer waits for of it. A buffer the host has taken that holds no
-  `SURFACE_ORDER` signals where another queue's buffer waits past what the
-  queue has signalled.
+  its stand-in, and one with no stand-in, or whose stand-in the platform refuses
+  before its commit, from a command buffer of its own on its queue. A signal the
+  platform refuses after it was encoded (its buffer's or its stand-in's commit
+  refused) is made so again, though the buffer holds no `SURFACE_ORDER`. Where
+  the queue makes no command buffer (the platform out of memory), or the
+  platform refuses that one too, the host sets the timeline on the CPU, once it
+  has reached what the queue's command buffers committed before signal, so no
+  signal comes before the queue's earlier work. A queue's destroy, or its
+  context's close, signals the last value a buffer waits for of it. A buffer
+  the host has taken that holds no `SURFACE_ORDER` signals where another
+  queue's buffer waits past what the queue has signalled.
 - A queue is known to the order from its create's answer on: the device tells
   the host of it before it answers, so a buffer of another queue that names one
   of its buffers waits for it though the host has yet to make the queue's handle.

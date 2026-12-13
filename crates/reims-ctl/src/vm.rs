@@ -13,19 +13,43 @@ use crate::paths;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = "vm.toml";
 
 /// The settings an older reims-ctl wrote that this one reads past, and leaves out of a VM's next
 /// save ([`Vm::save`]): apple-gfx's video acceleration, HiDPI and refresh rate, and an x86-64
-/// VM's installer kind and SMC key, which settings held before 2026-10-12.
-pub(crate) const RETIRED: [&str; 5] = [
+/// VM's installer kind and SMC key, which settings held before 2026-10-12; and a VM's own QEMU,
+/// an x86-64 VM's own accelerator, CPU and option ROM, and the keeping of its OpenCore image as
+/// it was, which settings held from 2026-12-11 ([`RETIRED_PER_VM`]).
+pub(crate) const RETIRED: [&str; 10] = [
     "video_acceleration",
     "display.hidpi",
     "display.refresh",
     "q35.installer_kind",
     "q35.osk",
+    RETIRED_PER_VM[0],
+    RETIRED_PER_VM[1],
+    RETIRED_PER_VM[2],
+    RETIRED_PER_VM[3],
+    RETIRED_PER_VM[4],
+];
+
+/// The settings of a VM's own QEMU, accelerator, CPU, option ROM and OpenCore image that a
+/// reims-ctl of 2026-12-11 wrote: no VM chooses these. Each VM runs the QEMU, accelerator, CPU
+/// and ROM reims-ctl gives it, and a start keeps a raw OpenCore image of the user's own that
+/// loads the guest's kexts, replacing only their files, and keeps an image it makes new: one in
+/// the VM's directory there as [`crate::opencore::OLD_IMAGE`] or [`crate::opencore::OLD_QCOW2`],
+/// by its format, and one elsewhere where it is ([`crate::opencore::renew_keeping`]). A
+/// VM whose settings name any of them is told once, at the first run of a reims-ctl without
+/// them ([`crate::migrate`], migration 7).
+pub(crate) const RETIRED_PER_VM: [&str; 5] = [
+    "qemu",
+    "q35.accel",
+    "q35.cpu",
+    "q35.graphics_rom",
+    "q35.keep_opencore",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -275,8 +299,9 @@ impl DiskCache {
 }
 
 /// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
-/// each window opens at its display's size of the resolution ([`Display::window_sizes`]) and keeps
-/// the size the person gives it, which its display follows, at the refresh rate of the host
+/// each window opens at its display's size of the resolution ([`Display::window_sizes`]), or keeps
+/// its display's shape of it ([`WindowSize::Shape`]), and keeps the size the person gives it,
+/// which its display follows, at the refresh rate of the host
 /// screen it is on, or at the VM's own refresh rate ([`Display::refresh_rate`]). The guest starts
 /// a HiDPI desktop by itself on a display whose window is at least 3840 pixels wide, and offers one
 /// in its Displays settings from 2880 (the kext's HiDPI modes, whose pixels halve exactly: the
@@ -295,8 +320,9 @@ pub struct Display {
         deserialize_with = "saved_display_count"
     )]
     pub count: u32,
-    /// The size each window opens at, `<width>x<height>`: one size for every display, or one for
-    /// each display, comma-separated, in the displays' order.
+    /// The size each window opens at, `<width>x<height>`, or the shape it keeps,
+    /// `<width>:<height>` ([`WindowSize`]): one for every display, or one for each display,
+    /// comma-separated, in the displays' order.
     pub resolution: String,
     /// Borderless windows that fill their screens: every display's.
     pub borderless: bool,
@@ -355,32 +381,34 @@ impl Display {
         (self.count != 1).then_some(self.count)
     }
 
-    /// The size each of reims-vgpu's windows opens at, display i's at i, from the resolution: one
-    /// size for every display, or a comma-separated list of one for each. In the host's points (a
-    /// guest point per host point), shrunk to fit the screen, which its guest takes in pixels and
-    /// follows: measured on a Linux desktop at 2.1x, 1280x720 opened 1280x720 points and the
-    /// guest ran 2688x1512. On a headless start, each display's mode. An error for a size that is
-    /// not one, or a list of another count of sizes than the displays.
-    pub fn window_sizes(&self) -> Result<Vec<(u32, u32)>> {
+    /// What each of reims-vgpu's windows opens at, display i's at i, from the resolution: one size
+    /// or shape for every display, or a comma-separated list of one for each ([`WindowSize`]). A
+    /// size is in the host's points (a guest point per host point), shrunk to fit the screen,
+    /// which its guest takes in pixels and follows: measured on a Linux desktop at 2.1x, 1280x720
+    /// opened 1280x720 points and the guest ran 2688x1512. On a headless start, each display's
+    /// mode is its size, or its shape's opening size. An error for an entry that is neither, a
+    /// shape refused ([`parse_window_size`]), or a list of another count than the displays.
+    pub fn window_sizes(&self) -> Result<Vec<WindowSize>> {
         let sizes = (self.resolution.split(','))
-            .map(|s| parse_resolution(s.trim()))
+            .map(|s| parse_window_size(s.trim()))
             .collect::<Result<Vec<_>>>()?;
         let count = self.count.max(1) as usize;
         match sizes.len() {
             1 => Ok(vec![sizes[0]; count]),
             n if n == count => Ok(sizes),
             n => bail!(
-                "the resolution gives {n} sizes for {count} display{}: give one size for every \
-                 display, or one for each display, comma-separated, as 2560x1440,1920x1080",
+                "the resolution gives {n} sizes for {count} display{}: give one size or shape for \
+                 every display, or one for each display, comma-separated, as 2560x1440,16:9",
                 if count == 1 { "" } else { "s" }
             ),
         }
     }
 
     /// The device's `resolution`, from [`Display::window_sizes`]: none where every display opens
-    /// at the device's own 1920x1080, as a QEMU built before the property takes; one size where
-    /// every display has it; else each display's, comma-separated, which QEMU's line writes with
-    /// each comma doubled ([`crate::qemu::opt`]). None for a resolution reims-ctl does not take.
+    /// at the device's own 1920x1080, as a QEMU built before the property takes; one size or
+    /// shape where every display has it; else each display's, comma-separated, which QEMU's line
+    /// writes with each comma doubled ([`crate::qemu::opt`]). None for a resolution reims-ctl does
+    /// not take.
     pub fn qemu_resolution(&self) -> Option<String> {
         self.qemu_resolution_of(self.count.max(1))
     }
@@ -390,12 +418,17 @@ impl Display {
     /// display 0's size.
     pub fn qemu_resolution_of(&self, displays: u32) -> Option<String> {
         let mut sizes = self.window_sizes().ok()?;
-        let named = |&(w, h): &(u32, u32)| format!("{w}x{h}");
         if sizes.iter().all(|s| *s == sizes[0]) {
-            (sizes[0] != (1920, 1080)).then(|| named(&sizes[0]))
+            (sizes[0] != WindowSize::Size(1920, 1080)).then(|| sizes[0].named())
         } else {
             sizes.resize(sizes.len().max(displays as usize), sizes[0]);
-            Some(sizes.iter().map(named).collect::<Vec<_>>().join(","))
+            Some(
+                sizes
+                    .iter()
+                    .map(|s| s.named())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
         }
     }
 
@@ -455,10 +488,133 @@ fn check_refresh_rate(hz: f64) -> Result<()> {
     Ok(())
 }
 
+/// What a display's window opens at, an entry of the resolution ([`parse_window_size`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSize {
+    /// `<width>x<height>`: the window opens at that size, and the person resizes it freely.
+    Size(u32, u32),
+    /// `<width>:<height>`, as written (16:10 stays 16:10, which is 8:5 reduced): the window keeps
+    /// that shape. Every size the person drags it to is a whole number of the shape's steps
+    /// ([`shape_step`]), so the guest is offered its pixels whole and fills it, and it opens at
+    /// [`WindowSize::opening`]. The library's window does the keeping (reims-vgpu-window's
+    /// `geometry::Shape`), as QEMU's `resolution` property gives it the shape; reims-ctl checks
+    /// the shape as the library does, and links nothing of it.
+    Shape(u32, u32),
+}
+
+/// The most pixels a shape's step may be either way ([`shape_step`]): the library's
+/// `SHAPE_STEP_MAX`, past which it refuses the shape, as QEMU's `resolution` property does.
+pub const SHAPE_STEP_MAX: u32 = 256;
+
+/// The most rows a window of a shape opens at ([`WindowSize::opening`]): the library's
+/// `SHAPE_DEFAULT_HEIGHT`.
+pub const SHAPE_DEFAULT_HEIGHT: u32 = 1080;
+
+/// The step of shape `a:b`: the least size of its ratio exactly that is a multiple of 16 pixels
+/// wide and an even number high, the guest's modes being so; every size a window of the shape
+/// takes is a whole number of them. 16:9 steps by 32x18, 16:10 by 16x10, 4:3 by 16x12, 64:27 by
+/// 128x54 and 21:9 (7:3) by 112x48.
+pub fn shape_step(a: u32, b: u32) -> (u32, u32) {
+    let g = gcd(a, b).max(1);
+    let (a, b) = (a / g, b / g);
+    let lcm = |x: u32, y: u32| x / gcd(x, y) * y;
+    let k = lcm(16 / gcd(a, 16), 2 / gcd(b, 2));
+    (k * a, k * b)
+}
+
+/// The greatest common divisor of `a` and `b`.
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl WindowSize {
+    /// The entry as the resolution and QEMU's `resolution` property write it: `2560x1440`, or
+    /// `16:9`.
+    pub fn named(self) -> String {
+        match self {
+            WindowSize::Size(w, h) => format!("{w}x{h}"),
+            WindowSize::Shape(a, b) => format!("{a}:{b}"),
+        }
+    }
+
+    /// The size the window opens at: a size's own, or for a shape the largest of whole steps at
+    /// most [`SHAPE_DEFAULT_HEIGHT`] high, one step at least (16:9 opens at 1920x1080, 16:10 at
+    /// 1728x1080, 4:3 at 1440x1080, 21:9 at 2464x1056), which the window shrinks by whole steps to
+    /// fit its screen.
+    pub fn opening(self) -> (u32, u32) {
+        match self {
+            WindowSize::Size(w, h) => (w, h),
+            WindowSize::Shape(a, b) => {
+                let (w, h) = shape_step(a, b);
+                let steps = (SHAPE_DEFAULT_HEIGHT / h).max(1);
+                (w * steps, h * steps)
+            }
+        }
+    }
+}
+
+/// An entry of the resolution: a size, `<width>x<height>` ([`parse_resolution`]), or a shape,
+/// `<width>:<height>`, each side 1 to 65535. A shape whose step is more than [`SHAPE_STEP_MAX`]
+/// pixels either way is refused (43:18, 3440x1440's, steps by 688x288), saying its reduced
+/// ratio and the nearest shape that is not ([`nearest_shape`]).
+pub fn parse_window_size(s: &str) -> Result<WindowSize> {
+    let Some((a, b)) = s.split_once(':') else {
+        let (w, h) = parse_resolution(s)?;
+        return Ok(WindowSize::Size(w, h));
+    };
+    let side = |v: &str| {
+        v.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (1..=65535).contains(v))
+    };
+    let (Some(a), Some(b)) = (side(a), side(b)) else {
+        bail!("a shape is <width>:<height>, each 1 to 65535, as 16:9, not {s:?}");
+    };
+    let (w, h) = shape_step(a, b);
+    if w > SHAPE_STEP_MAX || h > SHAPE_STEP_MAX {
+        let g = gcd(a, b);
+        let (a, b) = (a / g, b / g);
+        let (p, q) = nearest_shape(a, b);
+        let (pw, ph) = shape_step(p, q);
+        bail!(
+            "a window keeping {a}:{b} could take only sizes in whole steps of {w}x{h} pixels, and \
+             a step is at most {SHAPE_STEP_MAX} pixels either way: the nearest shape that works is \
+             {p}:{q}, in steps of {pw}x{ph}"
+        );
+    }
+    Ok(WindowSize::Shape(a, b))
+}
+
+/// The shape nearest `a:b` whose step is at most [`SHAPE_STEP_MAX`] pixels either way, of sides
+/// up to 64: the nearest ratio (by their logarithms' distance), then the smaller step. 43:18 has
+/// 12:5, and 683:384 (1366x768's) has 16:9.
+pub fn nearest_shape(a: u32, b: u32) -> (u32, u32) {
+    let target = (f64::from(a) / f64::from(b)).ln();
+    let mut best = ((1, 1), f64::INFINITY, u32::MAX);
+    for p in 1..=64 {
+        for q in 1..=64 {
+            let (w, h) = shape_step(p, q);
+            if gcd(p, q) != 1 || w > SHAPE_STEP_MAX || h > SHAPE_STEP_MAX {
+                continue;
+            }
+            let off = ((f64::from(p) / f64::from(q)).ln() - target).abs();
+            if off < best.1 || (off == best.1 && w.max(h) < best.2) {
+                best = ((p, q), off, w.max(h));
+            }
+        }
+    }
+    best.0
+}
+
+/// A size of the resolution, `<width>x<height>`, each side 1 to 65535 pixels.
 pub fn parse_resolution(s: &str) -> Result<(u32, u32)> {
-    let (w, h) = s
-        .split_once(['x', 'X'])
-        .with_context(|| format!("resolution must be <width>x<height>, not {s:?}"))?;
+    let (w, h) = s.split_once(['x', 'X']).with_context(|| {
+        format!("resolution must be <width>x<height> or a shape, <width>:<height>, not {s:?}")
+    })?;
     let w: u32 = w
         .trim()
         .parse()
@@ -575,6 +731,12 @@ pub struct Network {
         deserialize_with = "saved_ssh_port"
     )]
     pub ssh_port: Option<u16>,
+    /// Host ports forwarded into the guest over user networking ([`Forward`]): a guest
+    /// service made reachable from the host, and where a forward binds every interface
+    /// ([`ForwardBind::All`]) from the host's network, with no change to the guest's own
+    /// networking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
 }
 
 /// The SSH forward from host port `p`: none for 0, wherever a port is given, as QEMU's
@@ -597,7 +759,212 @@ impl Default for Network {
             enabled: true,
             mac: random_mac(),
             ssh_port: None,
+            forwards: Vec::new(),
         }
+    }
+}
+
+impl Network {
+    /// Refuses forwards QEMU could not take: a port of 0, which forwards a port nobody
+    /// is told, as with [`ssh_port`]; and one host port (under one protocol) forwarded
+    /// twice, the SSH port's included, which the second `hostfwd` could not bind. The
+    /// same port under the other protocol is another forward, and forwards held while
+    /// networking is off are refused by nothing: they are not made, and are made again
+    /// when it is on.
+    pub fn check(&self) -> Result<()> {
+        for (i, f) in self.forwards.iter().enumerate() {
+            f.check()?;
+            if self.forwards[..i]
+                .iter()
+                .any(|o| o.protocol == f.protocol && o.host_port == f.host_port)
+            {
+                bail!(
+                    "host port {}:{} is forwarded twice",
+                    f.protocol.as_str(),
+                    f.host_port
+                );
+            }
+        }
+        if let Some(p) = self.ssh_port
+            && self
+                .forwards
+                .iter()
+                .any(|f| f.protocol == ForwardProtocol::Tcp && f.host_port == p)
+        {
+            bail!("host port tcp:{p} is forwarded twice, as the SSH port and as a forward");
+        }
+        Ok(())
+    }
+}
+
+/// The protocol a forwarded host port speaks, as QEMU's `hostfwd` spells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardProtocol {
+    /// TCP, the default.
+    #[default]
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+impl ForwardProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForwardProtocol::Tcp => "tcp",
+            ForwardProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// The host address a forwarded port binds: this host alone, or every interface, so the
+/// guest's service is reachable from the host's network. It never names one interface:
+/// an address picked where the VM was made goes stale when the host's network changes,
+/// where binding every interface does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardBind {
+    /// 127.0.0.1: reachable from this host only. The default.
+    #[default]
+    Loopback,
+    /// 0.0.0.0: every host interface, the host's network included.
+    All,
+}
+
+impl ForwardBind {
+    pub fn addr(self) -> &'static str {
+        match self {
+            ForwardBind::Loopback => "127.0.0.1",
+            ForwardBind::All => "0.0.0.0",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "127.0.0.1" | "loopback" => Ok(ForwardBind::Loopback),
+            "0.0.0.0" | "all" => Ok(ForwardBind::All),
+            _ => bail!(
+                "a forward binds 127.0.0.1 (this host only) or 0.0.0.0 (every \
+                 interface), not {s:?}"
+            ),
+        }
+    }
+}
+
+/// One host port forwarded into the guest over user networking: QEMU's `hostfwd`, as
+/// `--forward` spells it (`tcp:0.0.0.0:1445-:445`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forward {
+    /// The protocol it speaks. TCP unless named.
+    #[serde(default)]
+    pub protocol: ForwardProtocol,
+    /// The host address it binds. This host alone unless it binds every interface.
+    #[serde(default)]
+    pub bind: ForwardBind,
+    /// The host port it listens on.
+    pub host_port: u16,
+    /// The guest address it forwards to, where one is named. None is user networking's
+    /// own guest address, as QEMU's empty guest address is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_addr: Option<Ipv4Addr>,
+    /// The guest port it forwards to.
+    pub guest_port: u16,
+}
+
+impl Forward {
+    /// A forward as `--forward` spells one, QEMU's own `hostfwd` spelling with its
+    /// protocol optional: `[tcp|udp:]<bind>:<host port>-<guest port>`, and
+    /// `[tcp|udp:]<bind>:<host port>-<guest addr>:<guest port>` where the guest address
+    /// is named. The bind is 127.0.0.1 or 0.0.0.0 (or `loopback` and `all`).
+    pub fn parse(s: &str) -> Result<Self> {
+        let (protocol, rest) = match s.split_once(':') {
+            Some((p, rest)) if p.eq_ignore_ascii_case("tcp") => (ForwardProtocol::Tcp, rest),
+            Some((p, rest)) if p.eq_ignore_ascii_case("udp") => (ForwardProtocol::Udp, rest),
+            _ => (ForwardProtocol::Tcp, s),
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (bind_s, host_s, guest_s) = match parts.as_slice() {
+            [bind, host, guest] => (*bind, *host, *guest),
+            _ => bail!(
+                "a forward is [tcp|udp:]<bind>:<host port>-<guest port> (for example \
+                 tcp:0.0.0.0:1445-:445), not {s:?}"
+            ),
+        };
+        // The host port and the guest address share one part, as QEMU spells them:
+        // `2222-` (no address named) or `2222-10.0.2.15`.
+        let Some((host_s, addr_s)) = host_s.split_once('-') else {
+            bail!(
+                "a forward is [tcp|udp:]<bind>:<host port>-<guest port> (for example \
+                 tcp:0.0.0.0:1445-:445), not {s:?}"
+            );
+        };
+        let bind = ForwardBind::parse(bind_s).with_context(|| {
+            format!("a forward is [tcp|udp:]<bind>:<host port>-<guest port>, not {s:?}")
+        })?;
+        let host_port: u16 = host_s
+            .parse()
+            .with_context(|| format!("a forward's host port, in {s:?}"))?;
+        let guest_port: u16 = guest_s
+            .parse()
+            .with_context(|| format!("a forward's guest port, in {s:?}"))?;
+        let guest_addr = if addr_s.is_empty() {
+            None
+        } else {
+            Some(
+                addr_s
+                    .parse::<Ipv4Addr>()
+                    .with_context(|| format!("a forward's guest address, in {s:?}"))?,
+            )
+        };
+        let forward = Forward {
+            protocol,
+            bind,
+            host_port,
+            guest_addr,
+            guest_port,
+        };
+        forward.check()?;
+        Ok(forward)
+    }
+
+    /// The SSH port's forward from host port `p` ([`Network::ssh_port`]): tcp on 127.0.0.1 to the
+    /// guest's port 22.
+    pub fn ssh(p: u16) -> Self {
+        Forward {
+            protocol: ForwardProtocol::Tcp,
+            bind: ForwardBind::Loopback,
+            host_port: p,
+            guest_addr: None,
+            guest_port: 22,
+        }
+    }
+
+    /// Refuses a forward QEMU could not make: a port of 0, which forwards a port nobody
+    /// is told.
+    pub fn check(&self) -> Result<()> {
+        if self.host_port == 0 {
+            bail!("a forward's host port is 1 to 65535, not 0");
+        }
+        if self.guest_port == 0 {
+            bail!("a forward's guest port is 1 to 65535, not 0");
+        }
+        Ok(())
+    }
+
+    /// This forward as QEMU's `hostfwd` takes it: `tcp:0.0.0.0:1445-:445`, with the
+    /// guest address where one is named.
+    pub fn hostfwd(&self) -> String {
+        let guest = match &self.guest_addr {
+            Some(a) => format!("{a}:{}", self.guest_port),
+            None => format!(":{}", self.guest_port),
+        };
+        format!(
+            "{}:{}:{}-{}",
+            self.protocol.as_str(),
+            self.bind.addr(),
+            self.host_port,
+            guest
+        )
     }
 }
 
@@ -627,6 +994,13 @@ pub struct Q35 {
     pub opencore: PathBuf,
     #[serde(default)]
     pub opencore_format: ImageFormat,
+    /// The SHA-256, in lowercase hex, of the image a renewal kept in the VM's directory when it
+    /// made the VM's image new, as [`crate::opencore::OLD_IMAGE`] or
+    /// [`crate::opencore::OLD_QCOW2`] by its format: the one file the next such renewal replaces,
+    /// or removes where it keeps an image of the other format, while its bytes are these
+    /// ([`crate::opencore::renew_keeping`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencore_kept: Option<String>,
     /// OVMF's code and variables (copies in the VM's directory).
     pub firmware_code: PathBuf,
     pub firmware_vars: PathBuf,
@@ -872,6 +1246,7 @@ impl VmConfig {
             check_env_name(k)?;
         }
         check_mac(&self.network.mac)?;
+        self.network.check().with_context(|| self.name.clone())?;
         self.check_usb()?;
         self.check_host_disks()?;
         match self.profile {
@@ -965,8 +1340,8 @@ impl VmConfig {
 
 impl VmConfig {
     /// What in these settings the VM's guest does not work with, each a sentence to show the
-    /// user: audio off, without which Safari's streaming players fail (docs/qemu.md, "x86-64
-    /// macOS guests: audio").
+    /// user: audio off, without which the streaming players of Apple's browser fail
+    /// (docs/qemu.md, "x86-64 macOS guests: audio").
     pub fn incompatibilities(&self) -> Vec<String> {
         let mut w = Vec::new();
         if !self.audio.enabled {
@@ -1013,6 +1388,77 @@ pub fn check_env_name(k: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The words of `text`, one shell-quoted string as `--extra-args` and the interface's fields take
+/// it, read as `sh` reads them. A backslash is taken only between single quotes, where it is
+/// itself: outside quotes the shell's quoting drops it, and between double quotes it takes one
+/// before `\`, `"`, `$` or a backtick with the next character, so a Windows path such as
+/// `D:\vms\a.qcow2` would reach QEMU as `D:vmsa.qcow2`. Such a backslash anywhere else is refused,
+/// naming its word and `what`, the flag or field, as unbalanced quotes are. Words already saved
+/// are a list and are never split again; a field shows them with [`quote_word`].
+pub fn split_args(text: &str, what: &str) -> Result<Vec<String>> {
+    if let Some(word) = escaped_word(text) {
+        bail!(
+            "{what}: a backslash outside single quotes, in {word}: the shell's quoting drops it, \
+             or takes it with the next character, between double quotes too. Put a Windows path \
+             between single quotes, as 'D:\\vms\\a.qcow2', and quote a space or a quote rather \
+             than put a backslash before it"
+        );
+    }
+    shlex::split(text).with_context(|| format!("{what}: unbalanced quotes"))
+}
+
+/// The word of `text` that holds its first backslash outside single quotes, as written
+/// ([`split_args`]); None where it has none. A backslash outside single quotes escapes the
+/// character after it, as the shell's quoting reads it, so that character ends no word or quote.
+fn escaped_word(text: &str) -> Option<&str> {
+    let mut quote = None;
+    let (mut start, mut in_word, mut found, mut escaped) = (0, false, false, false);
+    for (i, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') if c == '\'' => quote = None,
+            Some('\'') => {}
+            Some(_) => match c {
+                '"' => quote = None,
+                '\\' => (found, escaped) = (true, true),
+                _ => {}
+            },
+            None if matches!(c, ' ' | '\t' | '\n') => {
+                if found {
+                    return Some(&text[start..i]);
+                }
+                in_word = false;
+            }
+            None => {
+                if !in_word {
+                    (start, in_word) = (i, true);
+                }
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '\\' => (found, escaped) = (true, true),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if found { Some(&text[start..]) } else { None }
+}
+
+/// `word` written as [`split_args`] reads it back, for a field that shows saved words: shlex's
+/// quoting where that writes no backslash, else between single quotes, with each single quote of
+/// the word's own between double quotes. shlex writes a backslash of the word's, and a double
+/// quote beside a single one, between double quotes with a backslash before it, which
+/// `split_args` refuses.
+pub fn quote_word(word: &str) -> String {
+    match shlex::try_quote(word) {
+        Ok(q) if !q.contains('\\') => q.into_owned(),
+        _ => format!("'{}'", word.replace('\'', r#"'"'"'"#)),
+    }
 }
 
 /// A MAC as QEMU's `mac` property takes it: six pairs of hex digits, each pair after the first
@@ -1186,13 +1632,13 @@ impl Vm {
     /// [`qmp_socket_outside`] the VM's directory, in the runtime directory, for every VM: Windows
     /// makes a Unix socket a reparse point, which exFAT and FAT32 do not hold, so QEMU could not
     /// listen in a VM's directory on such a drive. Elsewhere it is [`qmp_socket_in`] the VM's
-    /// directory where that path fits.
+    /// directory where that path fits, and the same socket outside it where it does not.
     pub fn qmp_socket_made(&self) -> PathBuf {
         let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
         if cfg!(windows) {
             qmp_socket_outside(&self.dir, &runtime, &short)
         } else {
-            qmp_socket_in(&self.dir, &self.config.name, &runtime, &short)
+            qmp_socket_in(&self.dir, &runtime, &short)
         }
     }
 
@@ -1248,26 +1694,17 @@ fn hashed_name(bytes: &[u8]) -> String {
     format!("{hash:016x}.qmp")
 }
 
-/// The QMP socket of the VM named `name` in `dir`: `qmp.sock` in `dir` where that path is
-/// shorter than 100 bytes; else `<name>.qmp` in `runtime`, where that fits a socket; else, for
-/// a long name, `<hash>.qmp` there, 16 hex digits of the name's FNV-1a hash; else, where a long
-/// `runtime` leaves no room even for that, `<hash>.qmp` in `short`, which always fits. A VM's
-/// socket stays where earlier reims-ctl put it wherever that path fits, so a VM it started is
-/// found.
-pub fn qmp_socket_in(dir: &Path, name: &str, runtime: &Path, short: &Path) -> PathBuf {
+/// The QMP socket of the VM in `dir`: `qmp.sock` in `dir` where that path is shorter than 100
+/// bytes, where earlier reims-ctl put it too, so a VM it started is found; else the socket
+/// [`qmp_socket_outside`] `dir`, named for the directory, as on Windows. A socket named for the
+/// VM would be one socket for same-named VMs of two lists of VMs, and the second QEMU to start
+/// would take its path from the first.
+pub fn qmp_socket_in(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
     let own = dir.join(OWN_QMP_SOCKET);
     if own.as_os_str().len() < 100 {
         return own;
     }
-    let named = runtime.join(format!("{name}.qmp"));
-    if named.as_os_str().len() <= SOCKET_PATH_MAX {
-        return named;
-    }
-    let hashed = runtime.join(hashed_name(name.as_bytes()));
-    if hashed.as_os_str().len() <= SOCKET_PATH_MAX {
-        return hashed;
-    }
-    short.join(hashed_name(name.as_bytes()))
+    qmp_socket_outside(dir, runtime, short)
 }
 
 /// The QMP socket of the VM in `dir`, outside it whatever the file system `dir` is on:
@@ -1379,6 +1816,27 @@ impl Registry {
 pub(crate) mod tests {
     use super::*;
 
+    /// `quote_word` writes each word, a Windows path's backslashes, quotes of both kinds and an
+    /// empty one among them, so that `split_args` reads it back as it was.
+    #[test]
+    fn quote_word_reads_back_through_split_args() {
+        let words = [
+            "plain",
+            "",
+            "a b",
+            r"D:\vms\a.qcow2",
+            r"\\srv\share",
+            "it's",
+            r#"say "hi""#,
+            r#"it's "x" \ y"#,
+            "$HOME",
+            "^x",
+            "tab\there",
+        ];
+        let line = words.map(quote_word).join(" ");
+        assert_eq!(split_args(&line, "words").unwrap(), words, "{line}");
+    }
+
     /// A resolution is the window's first size, `<width>x<height>`; reims-vgpu's window opens
     /// at it, and the device's own 1920x1080 names none.
     #[test]
@@ -1387,7 +1845,10 @@ pub(crate) mod tests {
             resolution: resolution.into(),
             ..Default::default()
         };
-        assert_eq!(d("2560x1440").window_sizes().unwrap(), [(2560, 1440)]);
+        assert_eq!(
+            d("2560x1440").window_sizes().unwrap(),
+            [WindowSize::Size(2560, 1440)]
+        );
         assert_eq!(
             d("2560x1440").qemu_resolution().as_deref(),
             Some("2560x1440")
@@ -1425,10 +1886,13 @@ pub(crate) mod tests {
         };
         assert_eq!(
             d(3, "2560x1440").window_sizes().unwrap(),
-            [(2560, 1440), (2560, 1440), (2560, 1440)]
+            [WindowSize::Size(2560, 1440); 3]
         );
         let two = d(2, "2560x1440, 1920x1080");
-        assert_eq!(two.window_sizes().unwrap(), [(2560, 1440), (1920, 1080)]);
+        assert_eq!(
+            two.window_sizes().unwrap(),
+            [WindowSize::Size(2560, 1440), WindowSize::Size(1920, 1080)]
+        );
         assert_eq!(
             two.qemu_resolution().as_deref(),
             Some("2560x1440,1920x1080")
@@ -1441,8 +1905,8 @@ pub(crate) mod tests {
         let wrong = d(3, "2560x1440,1920x1080").check().unwrap_err().to_string();
         assert_eq!(
             wrong,
-            "the resolution gives 2 sizes for 3 displays: give one size for every display, or one \
-             for each display, comma-separated, as 2560x1440,1920x1080"
+            "the resolution gives 2 sizes for 3 displays: give one size or shape for every \
+             display, or one for each display, comma-separated, as 2560x1440,16:9"
         );
         let one = d(1, "2560x1440,1920x1080").check().unwrap_err().to_string();
         assert!(
@@ -1450,6 +1914,108 @@ pub(crate) mod tests {
             "{one}"
         );
         assert!(d(2, "2560x1440,0x1080").check().is_err());
+    }
+
+    /// A shape, `<width>:<height>`, keeps a display's window at it: its step the least size of
+    /// its ratio a multiple of 16 wide and even high (32:18's is 16:9's), the window opening at
+    /// the largest size of whole steps at most 1080 high. It mixes with sizes in a list, one for
+    /// each display (16:9,2560x1440 keeps the first window at 16:9 and leaves the second free),
+    /// and reaches the device as written.
+    #[test]
+    fn a_shape_keeps_its_display_s_window_at_it() {
+        let d = |count: u32, resolution: &str| Display {
+            count,
+            resolution: resolution.into(),
+            ..Default::default()
+        };
+        for (shape, step, opening) in [
+            ((16, 9), (32, 18), (1920, 1080)),
+            ((32, 18), (32, 18), (1920, 1080)),
+            ((16, 10), (16, 10), (1728, 1080)),
+            ((8, 5), (16, 10), (1728, 1080)),
+            ((4, 3), (16, 12), (1440, 1080)),
+            ((64, 27), (128, 54), (2560, 1080)),
+            ((7, 3), (112, 48), (2464, 1056)),
+            ((32, 9), (64, 18), (3840, 1080)),
+            ((9, 16), (144, 256), (576, 1024)),
+        ] {
+            assert_eq!(shape_step(shape.0, shape.1), step, "{shape:?}");
+            assert_eq!(
+                WindowSize::Shape(shape.0, shape.1).opening(),
+                opening,
+                "{shape:?}"
+            );
+        }
+        assert_eq!(
+            d(1, "16:9").window_sizes().unwrap(),
+            [WindowSize::Shape(16, 9)]
+        );
+        assert_eq!(d(1, " 32:18").qemu_resolution().as_deref(), Some("32:18"));
+        assert_eq!(d(1, "21:9").qemu_resolution().as_deref(), Some("21:9"));
+        assert_eq!(d(1, "16:10").qemu_resolution().as_deref(), Some("16:10"));
+        let mixed = d(2, "16:9,2560x1440");
+        assert_eq!(
+            mixed.window_sizes().unwrap(),
+            [WindowSize::Shape(16, 9), WindowSize::Size(2560, 1440)]
+        );
+        assert_eq!(mixed.qemu_resolution().as_deref(), Some("16:9,2560x1440"));
+        assert_eq!(
+            mixed.qemu_resolution_of(4).as_deref(),
+            Some("16:9,2560x1440,16:9,16:9")
+        );
+        assert_eq!(
+            d(3, "16:9").window_sizes().unwrap(),
+            [WindowSize::Shape(16, 9); 3]
+        );
+        for bad in [
+            "16:", ":9", "0:9", "16:0", "16:9:1", "a:b", "70000:1", "16x9:1",
+        ] {
+            assert!(d(1, bad).check().is_err(), "{bad}");
+            assert_eq!(d(1, bad).qemu_resolution(), None, "{bad}");
+        }
+    }
+
+    /// A shape whose step is more than 256 pixels either way is refused, saying its step, the
+    /// bound and the nearest shape that works: 43:18 (3440x1440's) steps by 688x288, and 12:5 is
+    /// nearest; 1366x768's ratio, 683:384, has 16:9. The bound's own shapes pass: 9:16 steps by
+    /// 144x256.
+    #[test]
+    fn a_shape_past_the_step_bound_is_refused_naming_the_nearest() {
+        let refused = parse_window_size("43:18").unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "a window keeping 43:18 could take only sizes in whole steps of 688x288 pixels, and a \
+             step is at most 256 pixels either way: the nearest shape that works is 12:5, in steps \
+             of 48x20"
+        );
+        let wide = parse_window_size("3440:1440").unwrap_err().to_string();
+        assert!(
+            wide.starts_with("a window keeping 43:18 could take "),
+            "{wide}"
+        );
+        assert_eq!(nearest_shape(683, 384), (16, 9));
+        assert_eq!(nearest_shape(1, 128), (1, 16));
+        assert_eq!(parse_window_size("9:16").unwrap(), WindowSize::Shape(9, 16));
+        assert!(parse_window_size("1:128").is_err());
+        for a in 1..=64 {
+            for b in 1..=64 {
+                let g = gcd(a, b);
+                let (w, h) = shape_step(a, b);
+                assert_eq!((w, h), shape_step(a / g, b / g), "{a}:{b}");
+                assert_eq!(w * b, h * a, "{a}:{b}");
+                assert!(w % 16 == 0 && h % 2 == 0, "{a}:{b}");
+                assert_eq!(
+                    parse_window_size(&format!("{a}:{b}")).is_ok(),
+                    w <= SHAPE_STEP_MAX && h <= SHAPE_STEP_MAX,
+                    "{a}:{b}"
+                );
+                if g == 1 && (w > SHAPE_STEP_MAX || h > SHAPE_STEP_MAX) {
+                    let (p, q) = nearest_shape(a, b);
+                    let (pw, ph) = shape_step(p, q);
+                    assert!(pw <= SHAPE_STEP_MAX && ph <= SHAPE_STEP_MAX, "{a}:{b}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1507,45 +2073,48 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every VM name has a QMP socket that binds, with a runtime directory as long as macOS's
-    /// `$TMPDIR/reims-ctl-<uid>` and a VM directory too long for its own; and a VM keeps the
-    /// socket earlier reims-ctl gave it wherever that fits.
+    /// A VM directory too long for its own QMP socket has one that binds, named for the
+    /// directory ([`qmp_socket_outside`]), with a runtime directory as long as macOS's
+    /// `$TMPDIR/reims-ctl-<uid>`; a directory of the default length keeps its own socket, the path
+    /// earlier reims-ctl gave it, byte for byte.
     #[test]
-    fn every_name_has_a_qmp_socket_that_binds() {
+    fn a_long_vm_directory_has_a_qmp_socket_that_binds() {
         let dir = Path::new("/Users/someone/VMs").join("d".repeat(80));
         let runtime = Path::new("/var/folders/rk/50k022t15gq2j9zcy6wcfkh00000gn/T/reims-ctl-501");
         let short = Path::new("/tmp/reims-ctl-501");
         for n in 1..=64 {
-            let s = qmp_socket_in(&dir, &"n".repeat(n), runtime, short);
+            let d = dir.join("n".repeat(n));
+            let s = qmp_socket_in(&d, runtime, short);
             assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+            assert_eq!(s, qmp_socket_outside(&d, runtime, short));
             assert_eq!(s.parent(), Some(runtime));
         }
+        // The default directories, on macOS and Linux, where alone this naming is used.
+        if cfg!(unix) {
+            for home in ["/Users/someone", "/home/someone"] {
+                let d = PathBuf::from(format!("{home}/.local/share/reims-ctl/vms/macos-26"));
+                let own = format!("{home}/.local/share/reims-ctl/vms/macos-26/qmp.sock");
+                let s = qmp_socket_in(&d, runtime, short);
+                assert_eq!(s.to_str(), Some(own.as_str()));
+            }
+        }
         assert_eq!(
-            qmp_socket_in(&dir, "macos-26", runtime, short),
-            runtime.join("macos-26.qmp")
-        );
-        assert_eq!(
-            qmp_socket_in(Path::new("/vms/a"), "a", runtime, short),
+            qmp_socket_in(Path::new("/vms/a"), runtime, short),
             Path::new("/vms/a/qmp.sock")
-        );
-        let long = "a".repeat(64);
-        let other = format!("{}b", "a".repeat(63));
-        assert_ne!(
-            qmp_socket_in(&dir, &long, runtime, short),
-            qmp_socket_in(&dir, &other, runtime, short)
         );
         // Bound where it falls, in the runtime directory or the short one: under a `$TMPDIR`
         // too long for even a hashed name, as a CI job's can be, the short one.
-        let tmp = std::env::temp_dir().join(format!("reims-ctl-qmp-{}", std::process::id()));
+        let name = format!("reims-ctl-qmp-{}", std::process::id());
+        let tmp = std::env::temp_dir().join(&name);
         #[cfg(unix)]
-        let short_tmp = Path::new("/tmp").join(format!("reims-ctl-qmp-{}", std::process::id()));
+        let short_tmp = Path::new("/tmp").join(&name);
         // Windows' short directory is the runtime one (`paths::short_runtime_dir`).
         #[cfg(windows)]
         let short_tmp = tmp.join("short");
         for d in [&tmp, &short_tmp] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let s = qmp_socket_in(&dir, &long, &tmp, &short_tmp);
+        let s = qmp_socket_in(&dir, &tmp, &short_tmp);
         let bound =
             crate::os::UnixListener::bind(&s).and_then(|_l| crate::os::UnixStream::connect(&s));
         for d in [&tmp, &short_tmp] {
@@ -1553,6 +2122,40 @@ pub(crate) mod tests {
         }
         assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
         bound.unwrap_or_else(|e| panic!("{}: {e}", s.display()));
+    }
+
+    /// Two VMs of one name, in two lists of VMs, in directories too long for their own sockets,
+    /// get two sockets, each named for its VM's directory: one named for the VM would be one
+    /// path for both, which the second QEMU to start would take from the first.
+    #[test]
+    fn two_vms_of_one_name_in_two_long_directories_get_two_sockets() {
+        let config: VmConfig = toml::from_str(
+            r#"
+            name = "mac"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            "#,
+        )
+        .unwrap();
+        let long = "d".repeat(80);
+        let at = |list: &str| Vm {
+            dir: PathBuf::from(format!("/Users/someone/{list}/{long}/mac")),
+            config: config.clone(),
+        };
+        let (a, b) = (at("first"), at("second"));
+        assert_eq!(a.name(), b.name());
+        assert_ne!(a.qmp_socket_made(), b.qmp_socket_made());
+        for vm in [&a, &b] {
+            let s = vm.qmp_socket_made();
+            assert_ne!(s.parent(), Some(vm.dir.as_path()), "{}", s.display());
+            assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+        }
     }
 
     /// A `$TMPDIR` or `$XDG_RUNTIME_DIR` so long that not even a hashed name fits there puts the
@@ -1564,13 +2167,13 @@ pub(crate) mod tests {
         let runtime = Path::new("/Users/someone").join("t".repeat(88));
         let short = Path::new("/tmp/reims-ctl-4294967295");
         for n in 1..=64 {
-            let s = qmp_socket_in(&dir, &"n".repeat(n), &runtime, short);
+            let s = qmp_socket_in(&dir.join("n".repeat(n)), &runtime, short);
             assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
             assert_eq!(s.parent(), Some(short), "{n}");
         }
         let fits = Path::new("/Users/someone").join("t".repeat(60));
         assert_eq!(
-            qmp_socket_in(&dir, &"n".repeat(64), &fits, short).parent(),
+            qmp_socket_in(&dir.join("n".repeat(64)), &fits, short).parent(),
             Some(fits.as_path())
         );
         #[cfg(unix)]
@@ -1750,11 +2353,13 @@ pub(crate) mod tests {
                 enabled: true,
                 mac: "52:54:00:01:02:03".into(),
                 ssh_port: Some(2222),
+                forwards: Vec::new(),
             },
             logs: Logs::default(),
             q35: Some(Q35 {
                 opencore: "opencore.qcow2".into(),
                 opencore_format: ImageFormat::Qcow2,
+                opencore_kept: None,
                 firmware_code: "OVMF_CODE.fd".into(),
                 firmware_vars: "OVMF_VARS.fd".into(),
                 installer: Some("/isos/BaseSystem.img".into()),
@@ -2496,6 +3101,176 @@ pub(crate) mod tests {
         c.network.ssh_port = None;
         let none = toml::to_string_pretty(&c).unwrap();
         assert_eq!(toml::from_str::<VmConfig>(&none).unwrap(), c);
+    }
+
+    /// A forward as `--forward` spells one reads as the forward it names, and goes back
+    /// to QEMU as the `hostfwd` it was given, protocol and guest address included; what
+    /// is not a forward (no `-` before the guest port, a port of 0, a bind that is
+    /// neither this host alone nor every interface) is refused.
+    #[test]
+    fn a_forward_parses_as_qemu_spells_it() {
+        let cases = [
+            (
+                "tcp:127.0.0.1:2222-:22",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::Loopback,
+                    host_port: 2222,
+                    guest_addr: None,
+                    guest_port: 22,
+                },
+                "tcp:127.0.0.1:2222-:22",
+            ),
+            (
+                "tcp:0.0.0.0:1445-:445",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::All,
+                    host_port: 1445,
+                    guest_addr: None,
+                    guest_port: 445,
+                },
+                "tcp:0.0.0.0:1445-:445",
+            ),
+            (
+                "udp:0.0.0.0:5353-:5353",
+                Forward {
+                    protocol: ForwardProtocol::Udp,
+                    bind: ForwardBind::All,
+                    host_port: 5353,
+                    guest_addr: None,
+                    guest_port: 5353,
+                },
+                "udp:0.0.0.0:5353-:5353",
+            ),
+            (
+                "127.0.0.1:5900-:5900",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::Loopback,
+                    host_port: 5900,
+                    guest_addr: None,
+                    guest_port: 5900,
+                },
+                "tcp:127.0.0.1:5900-:5900",
+            ),
+            (
+                "tcp:loopback:2222-10.0.2.15:22",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::Loopback,
+                    host_port: 2222,
+                    guest_addr: Some(Ipv4Addr::new(10, 0, 2, 15)),
+                    guest_port: 22,
+                },
+                "tcp:127.0.0.1:2222-10.0.2.15:22",
+            ),
+            (
+                "TCP:all:8080-:80",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::All,
+                    host_port: 8080,
+                    guest_addr: None,
+                    guest_port: 80,
+                },
+                "tcp:0.0.0.0:8080-:80",
+            ),
+        ];
+        for (given, want, hostfwd) in cases {
+            let forward = Forward::parse(given).unwrap();
+            assert_eq!(forward, want, "{given}");
+            assert_eq!(forward.hostfwd(), hostfwd, "{given}");
+        }
+        for given in [
+            "",
+            "none",
+            "tcp:127.0.0.1:2222:22",
+            "tcp:127.0.0.1:2222-:0",
+            "tcp:127.0.0.1:0-:22",
+            "tcp:127.0.0.1:99999-:22",
+            "sctp:127.0.0.1:2222-:22",
+            "tcp:10.0.2.2:2222-:22",
+            "tcp:127.0.0.1:2222-not-an-ip:22",
+            "tcp:127.0.0.1-:22",
+        ] {
+            assert!(Forward::parse(given).is_err(), "{given}");
+        }
+    }
+
+    /// Forwards a VM was given are saved and read back; settings that hold none, as
+    /// every VM made before them does, read with none and save without any.
+    #[test]
+    fn forwards_round_trip_and_settings_without_any_have_none() {
+        let mut c = x86_64_config();
+        c.network.forwards = vec![
+            Forward::parse("tcp:0.0.0.0:1445-:445").unwrap(),
+            Forward::parse("udp:127.0.0.1:5353-10.0.2.15:5353").unwrap(),
+        ];
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("forwards"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+
+        let plain = x86_64_config();
+        let text = toml::to_string_pretty(&plain).unwrap();
+        assert!(!text.contains("forwards"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), plain);
+    }
+
+    /// A saved forward that leaves its protocol and bind out is TCP on this host alone,
+    /// as `--forward` without them is.
+    #[test]
+    fn a_saved_forward_may_leave_its_protocol_and_bind_to_the_defaults() {
+        let n: Network =
+            toml::from_str("forwards = [{ host_port = 1445, guest_port = 445 }]\n").unwrap();
+        assert_eq!(
+            n.forwards,
+            vec![Forward {
+                protocol: ForwardProtocol::Tcp,
+                bind: ForwardBind::Loopback,
+                host_port: 1445,
+                guest_addr: None,
+                guest_port: 445,
+            }]
+        );
+    }
+
+    /// One host port under one protocol forwarded twice (the SSH port's included) and a
+    /// port of 0 are refused, where the same port under the other protocol is another
+    /// forward, and forwards under a networking that is off are held, not refused.
+    #[test]
+    fn a_forward_given_twice_or_over_the_ssh_port_is_refused() {
+        let mut c = x86_64_config();
+        let smb = Forward::parse("tcp:0.0.0.0:1445-:445").unwrap();
+        c.network.forwards = vec![smb, smb];
+        assert!(c.check().is_err());
+
+        let same_port_this_host = Forward::parse("tcp:127.0.0.1:1445-:445").unwrap();
+        c.network.forwards = vec![smb, same_port_this_host];
+        assert!(c.check().is_err());
+
+        let udp = Forward::parse("udp:0.0.0.0:1445-:1445").unwrap();
+        c.network.forwards = vec![smb, udp];
+        c.check().unwrap();
+
+        // The fixture's SSH forward is tcp on 2222.
+        let ssh_again = Forward::parse("tcp:0.0.0.0:2222-:22").unwrap();
+        c.network.forwards = vec![ssh_again];
+        assert!(c.check().is_err());
+
+        c.network.forwards = vec![Forward {
+            protocol: ForwardProtocol::Tcp,
+            bind: ForwardBind::Loopback,
+            host_port: 0,
+            guest_addr: None,
+            guest_port: 22,
+        }];
+        assert!(c.check().is_err());
+
+        let mut off = x86_64_config();
+        off.network.enabled = false;
+        off.network.forwards = vec![Forward::parse("tcp:0.0.0.0:1445-:445").unwrap()];
+        off.check().unwrap();
     }
 
     /// A VM a reims-ctl from before its paths on Windows had `\` alone made there: the registry

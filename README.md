@@ -6,10 +6,15 @@
 > platforms and GPU drivers, so how well it runs can still depend on your host and its GPU.
 > [docs/known-issues.md](docs/known-issues.md) lists what we know is wrong right now.
 
-reims-vgpu is a virtual GPU for macOS VMs. It gives x86-64 macOS running in QEMU on Linux or
-Windows accelerated graphics, on your GPU's Vulkan driver. The guest drives it with macOS drivers
-of our own, which `reims-ctl` puts in the VM's OpenCore image, so there's nothing to install in the
-guest yourself.
+reims-vgpu is a virtual GPU for macOS VMs. It gives macOS running in QEMU accelerated graphics, on
+your GPU's Vulkan driver, on x86-64 and arm64 hosts alike:
+
+- **x86-64 hosts**, Linux and Windows, run x86-64 macOS, and arm64 macOS with the CPU emulated.
+- **arm64 hosts**, Apple silicon Macs (under HVF) and arm64 Linux (under KVM), run arm64 macOS.
+
+The guest drives it with macOS drivers of our own, which `reims-ctl` adds to the VM for you (an
+x86-64 VM's OpenCore image carries them, and Ambrosia, our arm64 firmware, adds them as an arm64
+VM starts), so there's nothing to install in the guest yourself.
 
 Alongside the GPU, we ship a QEMU build that uses it, and `reims-ctl`, a small tool that creates
 and runs macOS VMs for you.
@@ -17,6 +22,10 @@ and runs macOS VMs for you.
 ![reims-vgpu running an x86_64 macOS 26 Tahoe guest desktop on a Linux host](assets/readme/reims-vgpu-macos-x86-desktop.png)
 
 *x86_64 macOS 26 Tahoe guest on a Linux host.*
+
+![reims-vgpu running an x86_64 macOS 27 guest desktop, with About This Mac open, on a Windows host](assets/readme/reims-vgpu-macos-27-x86-desktop-about-this-mac.png)
+
+*x86_64 macOS 27 guest on a Windows host with a Radeon 780M, from a contributor's run.*
 
 ![reims-vgpu running an arm64 macOS 26 Tahoe guest desktop on an Apple Silicon host](assets/readme/reims-vgpu-macos-arm64-desktop.png)
 
@@ -29,7 +38,8 @@ from Apple and sets the VM up for you, or uses a disk that already has macOS on 
 
 x86-64 macOS needs an x86-64 Linux host or an x86-64 Windows PC. Our drivers load on macOS 26.4
 and later for now; we've tested macOS 26 on an RTX 5080 laptop GPU and a Radeon 780M on Linux, and
-on an Intel UHD 630 on Windows 11.
+on an Intel UHD 630 on Windows 11. A contributor has also booted x86-64 macOS 27 to its desktop on a
+Windows host with a Radeon 780M; we haven't run it ourselves yet.
 
 On Linux, a VM on our virtual GPU needs Linux 7.2 or later. Before 7.2, the kernel hands an AMD
 GPU the wrong pages of the guest's memory, which can overwrite it. `reims-ctl` won't start one on
@@ -226,6 +236,12 @@ display, comma-separated, so `reims-ctl set mac --resolution 2560x1440,1920x1080
 displays a size each. The guest follows each window as you resize it. The guest's Displays settings also list a few smaller sizes of the window's shape: pick
 one and the window keeps its size, showing the guest's picture scaled up to fill it.
 [docs/api.md](docs/api.md) section 2 lists every setting and variable.
+
+A display can also keep a shape instead of a size: `reims-ctl set mac --resolution 16:9` opens
+its window at 1920x1080 (smaller if your screen is), and wherever you drag its edges, it ends
+exactly 16:9, in whole steps of 32x18 pixels, so the guest's picture fills it edge to edge.
+Sizes and shapes mix, one per display: `--resolution 16:9,2560x1440`. In full screen or
+maximized, you get the largest 16:9 picture that fits, centred between black bars.
 
 ## What's here
 

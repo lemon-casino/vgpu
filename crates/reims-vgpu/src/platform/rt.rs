@@ -43,8 +43,9 @@ impl ApiPlatform for RtPlatform {
     /// ([`ApiPlatform::placed_shape_image`]).
     const PLACED_SHAPE_IMAGES: bool = true;
 
-    /// rt places a pinned buffer or heap at its pin only inside a block it knows, and counts
-    /// each other one (`rt-gpu-address-unpinned`), which the decoder counts again by kind.
+    /// rt places a pinned buffer or heap at its pin only inside a block it knows that the make
+    /// names (`reims_vgpu_vulkan::rt_platform::buffer`, "A pinned address"), and counts each other
+    /// one (`rt-gpu-address-unpinned`), which the decoder counts again by kind.
     const PINS_IN_BLOCKS: bool = true;
 
     /// Each of rt's imports of the host's memory is a Vulkan allocation of its own while it lives
@@ -106,6 +107,14 @@ impl ApiPlatform for RtPlatform {
             None => self.system_default_device(),
             Some(id) => self.open_device(id),
         }
+    }
+
+    /// The limit rt's device is opened with from now on (`RtPlatform::set_host_memory_limit`):
+    /// rt refuses a Shared allocation of its pool, or a Private one spilling out of the GPU's
+    /// Private memory type, that would take the host memory it holds past it (rt's
+    /// `DeviceOptions::host_memory_limit` and `Limit::HostMemory`).
+    fn limit_host_memory(&self, bytes: Option<u64>) {
+        self.set_host_memory_limit(bytes);
     }
 
     /// The platform's let-go of the process's rt device (`RtPlatform::let_go_of_device`): where

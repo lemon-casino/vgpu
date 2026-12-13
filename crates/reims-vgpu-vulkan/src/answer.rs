@@ -171,24 +171,27 @@ pub fn out_of_host_memory_count() -> u64 {
 /// with each command buffer begun of a process that holds such a copy (`escaped-copy-commits`), and
 /// as its decoder drops what names an object whose posted create the host refused
 /// (`refused-object-named`) or an `UPLOADS_WRITTEN` record (`uploads-written-dropped`), makes a
-/// `Managed` texture two copies on unified memory (`managed-texture-two-copies`), answers a dynamic
+/// `Managed` 2D texture two copies on unified memory where the platform refused its texture over
+/// the CPU copy (`managed-texture-two-copies`) or a 2D array two copies there, as the platform
+/// makes no texture over a 2D array's CPU copy (`managed-2d-array-two-copies`), answers a dynamic
 /// library's create other than OK (`dynamic-library-create-failed`) and makes no function handle
 /// (`function-handle-unmade`), fails a pipeline create's finish (`pipeline-finish-failed`),
 /// answers refused a compute pipeline create held for its stage's fill (`stage-create-refused`)
-/// and carries out no message a raise kept it from (`decode-faulted`), and as a pages block's runs
-/// meet another live block's (`pages-block-overlaps`, and the most live at once,
-/// `pages-block-overlaps-live-most`), the platform refuses a copy of the surfaces' device caches'
-/// own (`surface-copy-refused`) or a writers' fence update (`surface-fence-refused`) and the
-/// decoder a deferred block's `SURFACE_PAGES` (`surface-carry-refused`, and their bytes,
-/// `surface-carry-refused-bytes`), the platform refuses the display's view, colour table or frame
-/// (`display-view-refused`, `display-table-refused`, `display-frame-refused`), a ring-0 answer
+/// and carries out no message a raise kept it from (`decode-faulted`), and as the platform refuses
+/// a copy of the surfaces' device caches' own (`surface-copy-refused`) or a writers' fence update
+/// (`surface-fence-refused`) and the decoder a deferred block's `SURFACE_PAGES`
+/// (`surface-carry-refused`, and their bytes, `surface-carry-refused-bytes`), the platform refuses
+/// the display's view, colour table or frame (`display-view-refused`, `display-table-refused`,
+/// `display-frame-refused`), the decoder holds no live texture over a surface the guest presents,
+/// answered invalid (`present-surface-no-texture`), a ring-0 answer
 /// goes on its ring a frame or more late over a make (`slow-answer-over-make`, and the longest,
 /// `slow-answer-over-make-max-ns`) or meets the dispatches' first-use waits
 /// (`slow-answer-first-use-waits`, of `rt-first-use-variant-waits`), pipeline creates' replies
 /// are posted (`pipeline-create-replies`, with their nanoseconds, `pipeline-create-reply-ns`, the
 /// longest, `pipeline-create-reply-max-ns`, those of 16.7 ms or more,
 /// `pipeline-create-replies-over-16ms`, and the waits' union, `pipeline-create-waiting-ns`), the
-/// pool's host memory is refused (`pool-host-memory-refused`) and its takes and zeroer work
+/// pool's host memory is refused (`pool-host-memory-refused`), a take finds no room in its range
+/// (`pool-full-refused-bytes`, by the byte) and its takes and zeroer work
 /// (`pool-take-*`, `pool-zero*`, `pool-zeroed-ahead-bytes`: `reims-vgpu`'s `pool`),
 /// and as its VA-API video on the rt platform on Windows lands a picture by the CPU's copy, the
 /// GPU's copy declined (`rt-video-gpu-copy-declined`), and draws a picture into a cache's planes
@@ -279,6 +282,20 @@ pub fn count_kind_by(code: &'static str, n: u64) {
     match counted.iter_mut().find(|(c, _)| *c == code) {
         Some((_, k)) => *k = k.saturating_add(n),
         None => counted.push((code, n)),
+    }
+}
+
+/// Sets each code of `values` to its value, all under one hold of the counts, so a counts line
+/// carries all of them or none: a kind whose count is a value of one event, which may fall, such
+/// as the bytes of the longest of something whose length another of them carries, where
+/// [`count_kind_by`] only adds. A value of 0 leaves the code off the line.
+pub fn count_kinds_as(values: &[(&'static str, u64)]) {
+    let mut counted = COUNTED.lock();
+    for &(code, n) in values {
+        match counted.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, k)) => *k = n,
+            None => counted.push((code, n)),
+        }
     }
 }
 
@@ -505,6 +522,21 @@ mod tests {
         count_kind(code);
         count_kind(code);
         assert_eq!(counted(), Some((code.to_owned(), 2)));
+    }
+
+    /// A kind set by code ([`count_kinds_as`]) is in the degradation counts with the value it was
+    /// set to last, which may be less than before, and a value of 0 leaves it off the line
+    #[test]
+    fn a_kind_set_by_code_carries_its_last_value() {
+        let (a, b) = ("test-set-by-code-a", "test-set-by-code-b");
+        let counted = |code: &str| (degradation_counts().into_iter()).find(|(c, _)| c == code);
+        count_kinds_as(&[(a, 7), (b, 3)]);
+        assert_eq!(
+            (counted(a), counted(b)),
+            (Some((a.to_owned(), 7)), Some((b.to_owned(), 3)))
+        );
+        count_kinds_as(&[(a, 2), (b, 0)]);
+        assert_eq!((counted(a), counted(b)), (Some((a.to_owned(), 2)), None));
     }
 
     /// The counts line written again where the counts changed carries the change: a kind

@@ -42,6 +42,7 @@ use crate::core::host::HostPtr;
 use crate::core::platform::Handle;
 use crate::core::platform::blit::ResourceRef;
 use crate::core::platform::types::NsErrorText;
+use crate::core::platform::values::NilCause;
 use crate::core::raise::RaiseResult;
 
 /// The identity of a resource argument.
@@ -126,6 +127,25 @@ impl<K: Kind> Fk<K> {
         let step = self.call(sel, args);
         let w = self.world().clone();
         step.create(policy, sel, || init(&w).map(|c| self.adopt(c)))
+    }
+
+    /// [`Fk::make`], with what a nil was for: memory's where the script answers
+    /// [`Step::OutOfMemory`], any other's otherwise.
+    pub fn make_or_cause<C: Kind>(
+        &self,
+        policy: Policy,
+        sel: &'static str,
+        args: Vec<Arg>,
+        init: impl FnOnce(&Arc<World>) -> Option<Fk<C>>,
+    ) -> RaiseResult<Result<Fk<C>, NilCause>> {
+        let step = self.call(sel, args);
+        let nil = match step {
+            Step::OutOfMemory => NilCause::Memory,
+            _ => NilCause::Other,
+        };
+        let w = self.world().clone();
+        let made = step.create(policy, sel, || init(&w).map(|c| self.adopt(c)))?;
+        Ok(made.ok_or(nil))
     }
 
     /// A creator the Vulkan platform refuses where `refused`: nil once its call is logged and its
@@ -653,6 +673,7 @@ mod tests {
                 length: 64,
                 options: vec![OptionSet::ResourceOptions(0)],
                 pinned_gpu_address: None,
+                pin_block: None,
                 contents: Some(bytes),
                 no_copy: true,
                 deallocator: Some(watch.buffer_deallocator()),
@@ -676,6 +697,7 @@ mod tests {
             heap_type: 1,
             options: vec![OptionSet::ResourceOptions(0)],
             pinned_gpu_address: None,
+            pin_block: None,
         };
         let watch = DeallocatorWatch::new();
         p.script().push("newHeapWithDescriptor:", Step::Nil);
@@ -999,6 +1021,7 @@ mod tests {
             heap_type: 1,
             options: vec![OptionSet::ResourceOptions(0)],
             pinned_gpu_address: None,
+            pin_block: None,
         };
         let heap = p.device().new_heap(&desc).unwrap().heap.unwrap();
         // 64 x 64 texels of 4 bytes: 16 KiB, one block of the fake's.
@@ -1042,6 +1065,7 @@ mod tests {
                 heap_type,
                 options: vec![OptionSet::ResourceOptions(2 << 4)],
                 pinned_gpu_address: None,
+                pin_block: None,
             };
             p.device().new_heap(&desc).unwrap().heap.unwrap()
         };
@@ -1265,6 +1289,7 @@ mod tests {
                 heap_type: 1,
                 options: vec![OptionSet::ResourceOptions(0)],
                 pinned_gpu_address: None,
+                pin_block: None,
             };
             d.new_heap(&desc).unwrap().heap.unwrap()
         };

@@ -12,15 +12,16 @@
 //!   ([`SHUTDOWN_TRACE`]), which tells why a stopped VM stopped
 //!   ([`crate::runtime::stop_reason`]);
 //! - QEMU's pid file;
-//! - user networking with virtio-net, and an optional SSH port forward; with networking off,
+//! - user networking with virtio-net, an optional SSH port forward, and the host ports it
+//!   forwards into the guest ([`crate::vm::Forward`]); with networking off,
 //!   `-nic none`, without which QEMU gives the machine its default NIC on user networking (on
 //!   q35 an e1000e in the first free slot, 1, where the root port's address is);
 //! - two virtio sound devices on the host's audio backend, which x86-64 macOS's AppleVirtIOSound
 //!   drives (docs/qemu.md, "x86-64 macOS guests: audio"): one with an output stream alone, since
-//!   Safari's Media Source players fail without an output device, and one with an input stream
-//!   alone, so a recording starts the guest's input whether or not an output plays (on one device
-//!   with both, the guest starts the input with each output and stops reading it, and a recording
-//!   made while an output plays gets nothing); and an ICH9 Intel HDA
+//!   the Media Source players of Apple's browser fail without an output device, and one with an
+//!   input stream alone, so a recording starts the guest's input whether or not an output plays
+//!   (on one device with both, the guest starts the input with each output and stops reading it,
+//!   and a recording made while an output plays gets nothing); and an ICH9 Intel HDA
 //!   controller with a line-out codec on that backend, for OpenCore's boot chime: its AudioDxe
 //!   drives HDA, not virtio sound, and x86-64 macOS 26 has no HDA driver, so the guest's only
 //!   output is the virtio device;
@@ -196,12 +197,21 @@ pub struct Ctx {
     pub sound: crate::os::SoundDevices,
     /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
     pub nested_vmx: bool,
+    /// Whether the QEMU an x86-64 VM on WHPX runs exposes `whpx-accel`'s `nested-virt` property:
+    /// `reims-ctl` then passes `-accel whpx,nested-virt=off` by default, or
+    /// `-accel whpx,nested-virt=on` when `extra_args` requests nested virtualization
+    /// (`property=vmx,value=on` or `nested-virt=on`).
+    pub whpx_nested_virt_off: bool,
     /// What an x86-64 guest's CPU line names in place of reims-ctl's own model on a host whose
     /// CPU lacks AVX2 ([`crate::host::host_model_without_avx2`]); None on any other host.
     pub model_without_avx2: Option<crate::host::HostModel>,
     /// Whether the guest's CPU lists the AVX-512 state components in CPUID leaf 0xD, QEMU's
     /// `x-avx512-xstate` ([`avx512_xstate`]).
     pub avx512_xstate: bool,
+    /// Host cryptographic CPU features absent from [`crate::vm::default_cpu_model`]
+    /// ([`crate::host::host_crypto_features`]), emitted as `<feature>=on` when the VM stays on
+    /// the default model so a VM's `cpu_flags` can turn any of them off.
+    pub cpu_extra_features: Vec<&'static str>,
     /// Whether QEMU takes `-smbios type=17`'s `memory_type`
     /// ([`crate::install::smbios_takes_memory_type`]).
     pub smbios_memory_type: bool,
@@ -236,7 +246,8 @@ pub struct Ctx {
 /// (guest/rgfxgate/src/RgfxGateXstate.cpp): a Zen 4 core leaves its op cache unused while a
 /// thread's XCR0 lacks the AVX-512 components. The guest still sees no AVX-512 in leaf 7. Given
 /// where each holds, asked in this order:
-/// - `kvm`: QEMU runs on KVM, which gives the guest leaf 0xD's components from the host's;
+/// - `kvm_or_whpx`: QEMU runs on KVM or WHPX, which both give the guest leaf 0xD's components
+///   from the host's;
 /// - `host_offsets`: the host's OS keeps the components, at whatever offsets its CPU lays them
 ///   out ([`crate::host::avx512_xstate_offsets`]): AMD's or Intel's. On Intel's layout its gain
 ///   is unmeasured, since no host it was measured on has one;
@@ -246,12 +257,12 @@ pub struct Ctx {
 ///   AVX-512 instructions loses its AVX-512 registers over a signal;
 /// - `qemu_knows`: the QEMU it runs has the property ([`crate::install::cpu_has_property`]).
 pub fn avx512_xstate(
-    kvm: bool,
+    kvm_or_whpx: bool,
     host_offsets: Option<[u32; 3]>,
     kexts_held: impl FnOnce() -> bool,
     qemu_knows: impl FnOnce() -> bool,
 ) -> bool {
-    kvm && host_offsets.is_some() && kexts_held() && qemu_knows()
+    kvm_or_whpx && host_offsets.is_some() && kexts_held() && qemu_knows()
 }
 
 /// What an arm64 VM boots on: Ambrosia's image ([`crate::ambrosia::image`]) and the
@@ -393,7 +404,28 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             &format!("memory-backend-ram,id=ram,size={mem},share=on"),
         ]);
     }
-    push(&["-accel", c.profile.accel(ctx.host), "-m", &mem]);
+    let has_custom_accel = c
+        .extra_args
+        .iter()
+        .any(|arg| arg == "-accel" || arg.starts_with("-accel="));
+    if has_custom_accel {
+        push(&["-m", &mem]);
+    } else {
+        let requests_nested_virt = c
+            .extra_args
+            .iter()
+            .any(|arg| arg.contains("property=vmx,value=on") || arg.contains("nested-virt=on"));
+        let accel = if c.profile.accel(ctx.host) == "whpx" && ctx.whpx_nested_virt_off {
+            if requests_nested_virt {
+                "whpx,nested-virt=on"
+            } else {
+                "whpx,nested-virt=off"
+            }
+        } else {
+            c.profile.accel(ctx.host)
+        };
+        push(&["-accel", accel, "-m", &mem]);
+    }
     // On a host whose CPU lacks AVX2, a VM on reims-ctl's own model runs on a model the host's CPU
     // is, and the features of reims-ctl's model that the host has and that one lacks follow
     // reims-ctl's flags, before the VM's own, less those the host lacks
@@ -417,6 +449,16 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     // takes it away.
     if ctx.avx512_xstate {
         cpu.push_str(",x-avx512-xstate=on");
+    }
+    // Extra host features that the default model leaves out, also as `name=value` so a VM's
+    // `-<feature>` or `<feature>=off` in `cpu_flags` turns any of them off. A VM on a custom
+    // CPU model keeps that model's own feature set.
+    if q.cpu_model == crate::vm::default_cpu_model() {
+        for feat in &ctx.cpu_extra_features {
+            cpu.push(',');
+            cpu.push_str(feat);
+            cpu.push_str("=on");
+        }
     }
     // The host CPU's brand string, which the guest reads as `machdep.cpu.brand_string`; QEMU's
     // model names its own ("Intel Core Processor (Skylake, IBRS, no TSX)"). It names the CPU and
@@ -702,7 +744,7 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         );
     }
     if !c.usb.is_empty() && ctx.host.os != Os::Linux {
-        bail!("{}", crate::usb::LINUX_ONLY);
+        bail!("{}", crate::usb::ONLY);
     }
     if !c.host_disks.is_empty() {
         bail!("{}", crate::disks::ONLY);
@@ -802,7 +844,13 @@ fn vmapple(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
 fn netdev(vm: &Vm) -> String {
     let mut n = "user,id=net0,ipv6=off".to_string();
     if let Some(p) = vm.config.network.ssh_port {
-        n.push_str(&format!(",hostfwd=tcp:127.0.0.1:{p}-:22"));
+        n.push_str(&format!(
+            ",hostfwd={}",
+            crate::vm::Forward::ssh(p).hostfwd()
+        ));
+    }
+    for f in &vm.config.network.forwards {
+        n.push_str(&format!(",hostfwd={}", f.hostfwd()));
     }
     n
 }
@@ -816,11 +864,13 @@ fn audio_backend<'a>(vm: &'a Vm, ctx: &'a Ctx) -> &'a str {
         .unwrap_or(&ctx.audio_backend)
 }
 
-/// QEMU's DirectSound (`dsound`) opens Windows' output and recording devices as QEMU starts, and
-/// QEMU ends where there is no output device. Where Windows has none, the VM's sound goes to
-/// `none`; where it has no recording device, the input device alone gets an audiodev of its own,
-/// `none`, so the guest records silence. What it returns: the backend of `snd0`, and whether the
-/// input device is apart. Every other backend is as the VM names it.
+/// QEMU's DirectSound (`dsound`) opens Windows' output and recording devices as its voices start,
+/// and a voice whose device is missing tries again once a second: an output voice meanwhile drops
+/// the guest's audio, and an input voice gives the guest nothing (docs/qemu.md, "Windows hosts:
+/// sound"). Where Windows has no output device, the VM's sound goes to `none`; where it has no
+/// recording device, the input device alone gets an audiodev of its own, `none`, so the guest
+/// records silence. What it returns: the backend of `snd0`, and whether the input device is
+/// apart. Every other backend is as the VM names it.
 pub fn sound_routing(backend: &str, devices: crate::os::SoundDevices) -> (&str, bool) {
     match backend {
         "dsound" if !devices.output => ("none", false),
@@ -1032,11 +1082,13 @@ pub(crate) mod tests {
                     enabled: true,
                     mac: "52:54:00:aa:bb:cc".into(),
                     ssh_port: Some(2326),
+                    forwards: Vec::new(),
                 },
                 logs: Logs::default(),
                 q35: Some(Q35 {
                     opencore: "opencore.qcow2".into(),
                     opencore_format: ImageFormat::Qcow2,
+                    opencore_kept: None,
                     firmware_code: "OVMF_CODE.fd".into(),
                     firmware_vars: "OVMF_VARS.fd".into(),
                     installer: None,
@@ -1065,8 +1117,10 @@ pub(crate) mod tests {
                 input: true,
             },
             nested_vmx: false,
+            whpx_nested_virt_off: false,
             model_without_avx2: None,
             avx512_xstate: false,
+            cpu_extra_features: Vec::new(),
             smbios_memory_type: true,
             smbios_error_correction: Some(3),
             smbios_memory_slots: None,
@@ -1167,6 +1221,44 @@ pub(crate) mod tests {
             .chain(&rest[ports + 4..])
             .map(|s| s.to_string())
             .collect()
+    }
+
+    /// A VM whose settings name a QEMU, accelerator, CPU, option ROM or kept OpenCore image of its
+    /// own, as a reims-ctl of 2026-12-11 wrote them ([`crate::vm::RETIRED_PER_VM`]), runs with the
+    /// command line of the same VM naming none, on a Linux host and on a Windows one.
+    #[test]
+    fn a_vms_retired_settings_leave_its_command_line_as_it_is() {
+        let env = crate::testenv::Env::new("qemu-retired");
+        let mut vm = q35_vm();
+        vm.dir = env.root.join("t");
+        std::fs::create_dir_all(&vm.dir).unwrap();
+        vm.save().unwrap();
+        let plain = Vm::load(&vm.dir).unwrap();
+        let file = vm.dir.join(CONFIG_FILE);
+        let text = std::fs::read_to_string(&file).unwrap().replacen(
+            "[q35]\n",
+            "[q35]\naccel = \"whpx,hyperv=off\"\ncpu = \"Haswell-noTSX,stepping=3,enforce\"\n\
+             graphics_rom = \"D:/prebuilt/ReimsGraphics.rom\"\nkeep_opencore = true\n",
+            1,
+        );
+        assert!(text.contains("keep_opencore"), "{text}");
+        std::fs::write(
+            &file,
+            format!("qemu = \"D:/qemu/qemu-system-x86_64.exe\"\n{text}"),
+        )
+        .unwrap();
+        let retired = Vm::load(&vm.dir).unwrap();
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        for host in [linux(), windows] {
+            assert_eq!(
+                invocation(&retired, &ctx(host)).unwrap().args,
+                invocation(&plain, &ctx(host)).unwrap().args,
+                "{host:?}"
+            );
+        }
     }
 
     /// An arm64 VM on an x86-64 Linux host: vmapple under TCG, a thread for each vCPU, in memfd
@@ -1338,7 +1430,7 @@ pub(crate) mod tests {
             name: String::new(),
         }];
         let e = invocation(&usb, &arm64_ctx(mac())).unwrap_err();
-        assert_eq!(e.to_string(), crate::usb::LINUX_ONLY);
+        assert_eq!(e.to_string(), crate::usb::ONLY);
         assert!(invocation(&arm64_vm(), &ctx(mac())).is_err(), "no Ambrosia");
     }
 
@@ -1959,6 +2051,56 @@ pub(crate) mod tests {
         assert!(!a.iter().any(|x| x == "-nic"));
     }
 
+    /// The forwards a VM was given reach its user networking after the SSH forward, on
+    /// an x86-64 VM and an arm64 one alike; with networking off they are not made, and
+    /// no other machine gets a NIC for them.
+    #[test]
+    fn host_forwards_reach_the_netdev() {
+        let mut q35 = q35_vm();
+        q35.config.network.forwards = vec![
+            Forward::parse("tcp:0.0.0.0:1445-:445").unwrap(),
+            Forward::parse("udp:127.0.0.1:5353-:5353").unwrap(),
+        ];
+        let inv = invocation(&q35, &ctx(linux())).unwrap();
+        assert!(
+            has(
+                &inv.args,
+                &[
+                    "-netdev",
+                    "user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:2326-:22,\
+                     hostfwd=tcp:0.0.0.0:1445-:445,hostfwd=udp:127.0.0.1:5353-:5353",
+                ]
+            ),
+            "{:?}",
+            inv.args
+        );
+
+        let mut arm = arm64_vm();
+        arm.config.network.ssh_port = None;
+        arm.config.network.forwards = vec![Forward::parse("tcp:0.0.0.0:5900-:5900").unwrap()];
+        let inv = invocation(&arm, &arm64_ctx(mac())).unwrap();
+        assert!(
+            has(
+                &inv.args,
+                &[
+                    "-netdev",
+                    "user,id=net0,ipv6=off,hostfwd=tcp:0.0.0.0:5900-:5900"
+                ]
+            ),
+            "{:?}",
+            inv.args
+        );
+
+        q35.config.network.enabled = false;
+        let inv = invocation(&q35, &ctx(linux())).unwrap();
+        assert!(has(&inv.args, &["-nic", "none"]), "{:?}", inv.args);
+        assert!(
+            !inv.args.iter().any(|a| a.contains("1445")),
+            "{:?}",
+            inv.args
+        );
+    }
+
     #[test]
     fn vmx_only_where_kvm_offers_it() {
         let cpu = |nested_vmx| {
@@ -2103,18 +2245,19 @@ pub(crate) mod tests {
         );
     }
 
-    /// QEMU's `x-avx512-xstate` only where each fact holds, asked in their order: KVM, the host's
-    /// AVX-512 state at any layout, AMD's or Intel's, the guest's kexts in the image, then a QEMU
-    /// that knows the property; neither the image nor QEMU is read where a fact before fails.
+    /// QEMU's `x-avx512-xstate` only where each fact holds, asked in their order: KVM or WHPX,
+    /// the host's AVX-512 state at any layout, AMD's or Intel's, the guest's kexts in the image,
+    /// then a QEMU that knows the property; neither the image nor QEMU is read where a fact before
+    /// fails.
     #[test]
     fn avx512_xstate_only_where_each_fact_holds() {
         const ZEN4: Option<[u32; 3]> = Some([832, 896, 1408]);
         const INTEL: Option<[u32; 3]> = Some([1088, 1152, 1664]);
         let asked = std::cell::RefCell::new(Vec::new());
-        let decide = |kvm, offsets, kexts: bool, knows: bool| {
+        let decide = |kvm_or_whpx, offsets, kexts: bool, knows: bool| {
             asked.borrow_mut().clear();
             avx512_xstate(
-                kvm,
+                kvm_or_whpx,
                 offsets,
                 || {
                     asked.borrow_mut().push("kexts");
@@ -2130,9 +2273,12 @@ pub(crate) mod tests {
             assert!(decide(true, offsets, true, true), "{offsets:?}");
             assert_eq!(*asked.borrow(), ["kexts", "qemu"]);
         }
-        // On WHPX, and on a host whose OS keeps no AVX-512 state.
-        for (kvm, offsets) in [(false, ZEN4), (false, INTEL), (true, None)] {
-            assert!(!decide(kvm, offsets, true, true), "{kvm} {offsets:?}");
+        // Off KVM and WHPX (on TCG or HVF), and on a host whose OS keeps no AVX-512 state.
+        for (kvm_or_whpx, offsets) in [(false, ZEN4), (false, INTEL), (true, None)] {
+            assert!(
+                !decide(kvm_or_whpx, offsets, true, true),
+                "{kvm_or_whpx} {offsets:?}"
+            );
             assert!(asked.borrow().is_empty());
         }
         // An image without the guest's kexts, and an older QEMU.
@@ -2247,13 +2393,64 @@ pub(crate) mod tests {
     /// `x-avx512-xstate=on` comes after `vmx=on` and before the VM's `cpu_flags`, so a VM's
     /// `x-avx512-xstate=off` there takes it away: QEMU applies `name=value` flags in order, the
     /// last one winning. Without it, the line is the one reims-ctl gave before it had the
-    /// property, byte for byte, as on a host without AVX-512 state, WHPX or an older QEMU.
+    /// property, byte for byte, as on a host without AVX-512 state or an older QEMU.
     #[test]
     fn avx512_xstate_comes_before_the_vms_cpu_flags() {
-        let cpu = |vm: &Vm, nested_vmx, avx512_xstate| {
+        let cpu = |host: Host, vm: &Vm, nested_vmx, avx512_xstate| {
             let c = Ctx {
                 nested_vmx,
                 avx512_xstate,
+                ..ctx(host)
+            };
+            let inv = invocation(vm, &c).unwrap();
+            let i = inv.args.iter().position(|x| x == "-cpu").unwrap();
+            inv.args[i + 1].clone()
+        };
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        };
+        let head = format!(
+            "{},kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on",
+            default_cpu_model()
+        );
+        let flags = default_cpu_flags();
+        let vm = q35_vm();
+        assert_eq!(
+            cpu(linux(), &vm, true, true),
+            format!("{head},vmx=on,x-avx512-xstate=on,{flags}")
+        );
+        assert_eq!(
+            cpu(linux(), &vm, false, true),
+            format!("{head},x-avx512-xstate=on,{flags}")
+        );
+        assert_eq!(
+            cpu(windows, &vm, false, true),
+            format!("{head},x-avx512-xstate=on,{flags}")
+        );
+        assert_eq!(
+            cpu(linux(), &vm, true, false),
+            format!("{head},vmx=on,{flags}")
+        );
+        assert_eq!(cpu(linux(), &vm, false, false), format!("{head},{flags}"));
+        let mut off = q35_vm();
+        off.config.q35.as_mut().unwrap().cpu_flags = format!("{flags},x-avx512-xstate=off");
+        assert_eq!(
+            cpu(linux(), &off, false, true),
+            format!("{head},x-avx512-xstate=on,{flags},x-avx512-xstate=off")
+        );
+        assert_eq!(
+            cpu(windows, &off, false, true),
+            format!("{head},x-avx512-xstate=on,{flags},x-avx512-xstate=off")
+        );
+    }
+
+    #[test]
+    fn host_crypto_features_come_before_the_vms_cpu_flags() {
+        let cpu_with = |vm: &Vm, feats: Vec<&'static str>, cpu_brand: Option<&str>| {
+            let c = Ctx {
+                cpu_extra_features: feats,
+                cpu_brand: cpu_brand.map(String::from),
                 ..ctx(linux())
             };
             let inv = invocation(vm, &c).unwrap();
@@ -2267,20 +2464,130 @@ pub(crate) mod tests {
         let flags = default_cpu_flags();
         let vm = q35_vm();
         assert_eq!(
-            cpu(&vm, true, true),
-            format!("{head},vmx=on,x-avx512-xstate=on,{flags}")
+            cpu_with(&vm, vec!["sha-ni", "vaes", "vpclmulqdq"], None),
+            format!("{head},sha-ni=on,vaes=on,vpclmulqdq=on,{flags}")
         );
         assert_eq!(
-            cpu(&vm, false, true),
-            format!("{head},x-avx512-xstate=on,{flags}")
+            cpu_with(&vm, vec!["sha-ni", "vaes", "vpclmulqdq"], Some("Brand")),
+            format!("{head},sha-ni=on,vaes=on,vpclmulqdq=on,model-id=Brand,{flags}")
         );
-        assert_eq!(cpu(&vm, true, false), format!("{head},vmx=on,{flags}"));
-        assert_eq!(cpu(&vm, false, false), format!("{head},{flags}"));
+        assert_eq!(cpu_with(&vm, Vec::new(), None), format!("{head},{flags}"));
+
         let mut off = q35_vm();
-        off.config.q35.as_mut().unwrap().cpu_flags = format!("{flags},x-avx512-xstate=off");
+        off.config.q35.as_mut().unwrap().cpu_flags = format!("{flags},sha-ni=off,-vaes");
         assert_eq!(
-            cpu(&off, false, true),
-            format!("{head},x-avx512-xstate=on,{flags},x-avx512-xstate=off")
+            cpu_with(&off, vec!["sha-ni", "vaes", "vpclmulqdq"], None),
+            format!("{head},sha-ni=on,vaes=on,vpclmulqdq=on,{flags},sha-ni=off,-vaes")
+        );
+
+        let mut custom = q35_vm();
+        custom.config.q35.as_mut().unwrap().cpu_model = "Penryn".into();
+        let custom_cpu = cpu_with(&custom, vec!["sha-ni", "vaes", "vpclmulqdq"], None);
+        assert!(!custom_cpu.contains("sha-ni"));
+        assert!(!custom_cpu.contains("vaes"));
+        assert!(!custom_cpu.contains("vpclmulqdq"));
+
+        let arm_inv = invocation(
+            &arm64_vm(),
+            &Ctx {
+                cpu_extra_features: vec!["sha-ni"],
+                ..arm64_ctx(mac())
+            },
+        )
+        .unwrap();
+        assert!(!arm_inv.args.iter().any(|a| a.contains("sha-ni")));
+    }
+
+    /// A Windows host's x86-64 VM runs on `-accel whpx,nested-virt=off` where the QEMU it runs has
+    /// `whpx-accel`'s `nested-virt`, and on `-accel whpx` where it has not; KVM's accelerator takes
+    /// no such switch.
+    #[test]
+    fn a_whpx_vm_leaves_nested_virtualization_off_where_qemu_has_the_switch() {
+        let windows = Host {
+            arch: Arch::X86_64,
+            os: Os::Windows,
+        };
+        let accel_for = |host: Host, whpx_nested_virt_off: bool| {
+            let c = Ctx {
+                whpx_nested_virt_off,
+                ..ctx(host)
+            };
+            let inv = invocation(&q35_vm(), &c).unwrap();
+            let i = inv.args.iter().position(|x| x == "-accel").unwrap();
+            inv.args[i + 1].clone()
+        };
+        assert_eq!(accel_for(windows, true), "whpx,nested-virt=off");
+        assert_eq!(accel_for(windows, false), "whpx");
+        assert_eq!(accel_for(linux(), true), "kvm");
+    }
+
+    /// When a Windows WHPX VM's `extra_args` requests nested virtualization
+    /// (`property=vmx,value=on` or `nested-virt=on`) and QEMU's `whpx-accel` supports
+    /// `nested-virt`, `reims-ctl` emits `-accel whpx,nested-virt=on`; a custom `-accel` in
+    /// `extra_args` suppresses the built-in `-accel` so it is never duplicated.
+    #[test]
+    fn a_whpx_vm_enables_nested_virt_when_extra_args_request_it() {
+        let windows = Host {
+            arch: Arch::X86_64,
+            os: Os::Windows,
+        };
+        let whpx_ctx = Ctx {
+            whpx_nested_virt_off: true,
+            ..ctx(windows)
+        };
+        let legacy_ctx = Ctx {
+            whpx_nested_virt_off: false,
+            ..ctx(windows)
+        };
+
+        for extra in [
+            vec![
+                "-global".to_string(),
+                "driver=x86_64-cpu,property=vmx,value=on".to_string(),
+            ],
+            vec![
+                "-object".to_string(),
+                "whpx-accel,id=whpx0,nested-virt=on".to_string(),
+            ],
+        ] {
+            let mut vm = q35_vm();
+            vm.config.extra_args = extra;
+            let inv = invocation(&vm, &whpx_ctx).unwrap();
+            let accels: Vec<&str> = inv
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "-accel")
+                .map(|w| w[1].as_str())
+                .collect();
+            assert_eq!(accels, ["whpx,nested-virt=on"], "{:?}", inv.args);
+
+            let legacy = invocation(&vm, &legacy_ctx).unwrap();
+            let legacy_accels: Vec<&str> = legacy
+                .args
+                .windows(2)
+                .filter(|w| w[0] == "-accel")
+                .map(|w| w[1].as_str())
+                .collect();
+            assert_eq!(legacy_accels, ["whpx"], "{:?}", legacy.args);
+        }
+
+        let mut custom = q35_vm();
+        custom.config.extra_args = vec![
+            "-accel".into(),
+            "whpx,kernel-irqchip=off,nested-virt=on".into(),
+        ];
+        let inv = invocation(&custom, &whpx_ctx).unwrap();
+        let accels: Vec<&str> = inv
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-accel")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(
+            accels,
+            ["whpx,kernel-irqchip=off,nested-virt=on"],
+            "{:?}",
+            inv.args
         );
     }
 
@@ -2299,8 +2606,8 @@ pub(crate) mod tests {
         assert!(!inv.args.iter().any(|a| a.contains("virtio-sound")));
     }
 
-    /// On DirectSound, which opens Windows' devices as QEMU starts: with no recording device the
-    /// input device records from an audiodev of its own, `none`, and with no output device the
+    /// On DirectSound, which opens Windows' devices as its voices start: with no recording device
+    /// the input device records from an audiodev of its own, `none`, and with no output device the
     /// VM's sound is all `none`, each said at the start; the other backends, and `none` itself,
     /// are as the VM names them whatever the host has.
     #[test]

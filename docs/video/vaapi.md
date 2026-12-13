@@ -273,10 +273,11 @@ back one of four ways (`src/vaapi/va/surface.rs`, `Readback`;
   the fallback where the import or the context cannot be made, with a
   line in the log saying why, as with no `/dev/udmabuf` the process may
   open (on the AMD host it is `root:kvm`, mode 660, and the user is in
-  `kvm`) or a frame past udmabuf's `size_limit_mb`: at its stock 64 MiB,
-  an 8192x4352 P010 frame (107 MB staged) is past it, and an 8-bit one
-  (53 MB) or a 4K P010 one (25 MB) is not. A staged run that fails later
-  logs a warning and moves the pool to it.
+  `kvm`) or a frame past udmabuf's `size_limit_mb`: at Linux 7.2's default
+  of 64 MiB, an 8192x4352 P010 frame (107 MB staged) is past it, and an
+  8-bit one (53 MB) or a 4K P010 one (25 MB) is not; from 7.3 the default
+  is `INT_MAX` MiB, no limit, and every frame fits. A staged run that
+  fails later logs a warning and moves the pool to it.
 - **`vaDeriveImage`**, where the driver makes no image.
 - **Mapped**: `vaExportSurfaceHandle`, the dma-buf mapped, and
   `DMA_BUF_IOCTL_SYNC` around the copy. It is refused with the export's
@@ -415,25 +416,30 @@ writes them from a scratch the driver wrote, and in pages the CPU's
 copy.
 
 **What udmabuf takes.** The kernel's `udmabuf` puts at most `list_limit`
-runs of pages and `size_limit_mb` MiB in one dma-buf: 1,024 and 64 at its
-stock limits, and nothing here asks a host to change them. Nearly every
-page of the guest's RAM is a run of its own in the memfd (measured in a
-guest's boot: 3,040 runs for a 4K NV12 buffer, 6,078 for P010), so one
-dma-buf holds about 4 MiB of it. The host refuses a dma-buf past either
+runs of pages and `size_limit_mb` MiB in one dma-buf. By default
+`list_limit` is 1,024 and `size_limit_mb` 64 on Linux 7.2, the oldest Linux
+the device runs on; from 7.3 `size_limit_mb` is `INT_MAX`, no limit, and
+`list_limit` still 1,024 (**read**, upstream `drivers/dma-buf/udmabuf.c` at
+v7.2 and v7.3). Nothing here asks a host to change them. Nearly every page
+of the guest's RAM is a run of its own in the memfd (measured in a guest's
+boot: 3,040 runs for a 4K NV12 buffer, 6,078 for P010), so one dma-buf
+holds about 4 MiB of it, `list_limit` binding long before `size_limit_mb`.
+The host refuses a dma-buf past either
 limit before it asks the kernel, with its count of runs and bytes and the
 limits as `/sys/module/udmabuf/parameters` has them then (core's
 `DmaBufError::TooLarge`, from the Vulkan platform's
 `LendRefusal::TooLarge`), and the crate imports the pages in as many
 strips as that count calls for: one, the whole frame, where each plane
 fits in a dma-buf, else more, until every strip's planes fit, up to 64
-strips (`MOST_STRIPS`) and none of fewer than two rows. At the stock
-limits a 720p frame and a 1080p 10-bit one take one strip, a 4K NV12 one
-two or three and a 4K P010 one four or five, by the planes' pitches. A
-frame past 64 strips at the host's limits, which no size the decoders
-make is at the stock ones, is declined and copied by the CPU, the reason
-logged: `no dma-buf of the buffer in 64 strips or fewer: N pieces of 0x…
-bytes do not fit udmabuf's list_limit 1024 and size_limit_mb 64`. Higher
-limits give fewer strips and change nothing else.
+strips (`MOST_STRIPS`) and none of fewer than two rows. At either
+kernel's defaults a 720p frame and a 1080p 10-bit one take one strip, a 4K
+NV12 one two or three and a 4K P010 one four or five, by the planes'
+pitches. A frame past 64 strips at the host's limits, which no size the
+decoders make is at either kernel's defaults, is declined and copied by
+the CPU, the reason logged, on Linux 7.2: `no dma-buf of the buffer in 64
+strips or fewer: N pieces of 0x… bytes do not fit udmabuf's list_limit
+1024 and size_limit_mb 64`. Higher limits give fewer strips and change
+nothing else.
 
 **The driver's lock.** Mesa's VA frontend waits for a processing run in
 `vaSyncSurface` with its display's lock held: it waits for the output
@@ -586,13 +592,25 @@ answers for its device, `rt_platform::HostGpu`). The arm
   (`video_host`'s `Landing::failed_in_caches`), once the driver answered:
   the device's reads see what the hardware left, as a Mac's reads of an
   IOSurface do. A stall's work, which may still write, is waited for first:
-  the landing waits for the work it kept (the stalled pool, the frame's
-  target, a stalled write into the cache) to be let go, up to
+  the landing waits for the work it kept (the frame's target, the runs
+  into the cache) to be let go, up to
   `video_host::STALL_HOLD` (10 s), and the process dies past it. A picture
   whose video processing into its output's pages, where they lie, stalled
   is held the same way before the session signals its failure
   (`video_host`'s `hold_stalled_landing`), so the guest's command buffer
-  completes only once nothing of the host's writes the pages.
+  completes only once nothing of the host's writes the pages. The stalled
+  pool itself holds nothing: its work writes the surfaces the pool made and
+  its staged copy back's, its own (`Kept::writes_lent` in `surface.rs`).
+  What may write a caller's memory is kept apart, and held, by the thread
+  whose wait answered the stall, a pool an earlier frame stalled included:
+  the runs into an import, which go to the driver right behind the decode,
+  whatever their own wait answered (`keep_runs_behind` in `zero_copy.rs`),
+  and a decode into a target, which the decoder's DPB may hold past the
+  landing (`keep_stalled_target`). So a picture read back whose decode
+  stalled fails at once, and the process lives, up to
+  `device_wait::UNHELD_MOST` (2) such works kept at once, while one whose
+  runs or target decode were issued behind the stall is held as above
+  ([bugs.md](bugs.md), D38).
 - **Surfaces.** A picture holds its decode surface until it lands, and
   the session holds no more pictures unlanded than the decoder's spare
   frames (`SPARE_FRAMES`, 2). The decoder's pool makes a surface only for

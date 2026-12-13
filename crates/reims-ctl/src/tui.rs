@@ -1587,11 +1587,12 @@ impl App {
             let warned = runtime::prepare(&mut vm, &mut |s| said.push(s.to_string()));
             // A start that fails still tells what was done to the VM first, as the move of its
             // disk to NVMe, which stays.
-            let started = match runtime::start(&vm, host, false, p) {
-                Ok(started) => started,
-                Err(e) if said.is_empty() => return Err(e),
-                Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
-            };
+            let started =
+                match runtime::start(&vm, host, false, &runtime::StartExtras::default(), p) {
+                    Ok(started) => started,
+                    Err(e) if said.is_empty() => return Err(e),
+                    Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
+                };
             let mut s = started_line(vm.name(), started.pid, &started.window);
             for n in said.iter().chain(&warned).chain(&started.note) {
                 s.push_str("; ");
@@ -2127,9 +2128,9 @@ impl App {
         if self.offer_restart() {
             return;
         }
-        match runtime::invocation_for_print(&vm, self.host) {
+        match runtime::invocation_for_print(&vm, self.host, false) {
             Ok(inv) => {
-                let script = inv.shell_script(&cli::script_comment(&vm));
+                let script = inv.shell_script(&cli::script_comment(&vm, false));
                 self.overlay = Some(Overlay::Text {
                     title: format!(
                         "{}: the QEMU command  (w write launch.sh · y copy · Esc close)",
@@ -2343,7 +2344,7 @@ impl App {
         fields.extend([
             Field::choice("source", "macOS from", opts(&[("download", "Download it from Apple"), ("installer", "An installer image of my own"), ("disk", "A disk that has macOS already")]), "download", "reims-ctl downloads the installer, makes the VM's OpenCore image and a new disk, and the VM boots into the installer."),
             Field::choice("macos", "macOS version", options, &first, &version_help).show_if("source", &["download"]),
-            Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network (macOS 11 and later). Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
+            Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network. Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
             Field::text("release", "Release", "", "Optional: an exact release of that macOS, such as 26.6.2; empty for the newest. reims-util offline-installer list lists them.").placeholder("the newest").show_if("installer_kind", &["offline"]),
             Field::path("installer", "Installer image", "", "An installer to boot (Tab completes): a raw image, such as a recovery image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory. Once macOS is installed, eject it in the edit form (e), with the VM running or not: it goes at the VM's next start.").show_if("source", &["installer"]),
             Field::text("disk_size", "Disk size", "128G", "The new disk's size; it takes only what the guest writes.").show_if("source", &["download", "installer"]),
@@ -2528,13 +2529,13 @@ impl App {
         let extra = c
             .extra_args
             .iter()
-            .map(|a| crate::qemu::quote(a))
+            .map(|a| crate::vm::quote_word(a))
             .collect::<Vec<_>>()
             .join(" ");
         let env = c
             .extra_env
             .iter()
-            .map(|(k, v)| format!("{k}={}", crate::qemu::quote(v)))
+            .map(|(k, v)| format!("{k}={}", crate::vm::quote_word(v)))
             .collect::<Vec<_>>()
             .join(" ");
         fields.extend([
@@ -2542,7 +2543,8 @@ impl App {
                 "extra_args",
                 "Extra QEMU args",
                 &extra,
-                "More arguments for QEMU, shell-quoted.",
+                "More arguments for QEMU, shell-quoted; one with a backslash, as a Windows path \
+                 has, in '...'.",
             )
             .placeholder("none"),
             Field::text(
@@ -2550,7 +2552,7 @@ impl App {
                 "Extra environment",
                 &env,
                 "KEY=VALUE pairs for QEMU's environment, shell-quoted; a KEY is letters, digits \
-                 and _, not starting with a digit.",
+                 and _, not starting with a digit; a VALUE with a backslash in '...'.",
             )
             .placeholder("none"),
         ]);
@@ -2664,7 +2666,7 @@ impl App {
                     self.spawn_for(f, name, first, move |p| {
                         let mut done = Vec::new();
                         if image {
-                            done.push(opencore::renew(&mut vm, picker, p)?);
+                            done.push(opencore::renew_keeping(&mut vm, picker, p)?);
                         }
                         if let Some(path) = installer {
                             done.push(set_installer(&mut vm, path, p)?);
@@ -2801,12 +2803,6 @@ impl App {
                 version: slug,
                 offline,
             });
-        }
-        if !version.has_offline() {
-            bail!(
-                "{} has no offline installer (macOS 11 and later do): choose Online",
-                version.name
-            );
         }
         let release = f.text("release");
         if release.is_empty() {
@@ -3193,7 +3189,7 @@ fn vm_menu(row: &VmRow, all: bool, host: Host) -> Vec<(VmCommand, &'static str)>
 fn usb_available(host: Host, vm: &Vm) -> Result<(), String> {
     crate::usb::available(host)?;
     if vm.config.profile == Profile::VmappleArm64 && host.os != Os::Linux {
-        return Err(format!("{}: {}", vm.name(), crate::usb::LINUX_ONLY));
+        return Err(format!("{}: {}", vm.name(), crate::usb::ONLY));
     }
     Ok(())
 }
@@ -3256,10 +3252,14 @@ fn gpu_from_choice(id: &str, list: &[GpuInfo]) -> crate::vm::Gpu {
 }
 
 const RESOLUTION_HELP: &str = "The size each window opens at, WIDTHxHEIGHT in the desktop's \
-     points, shrunk to fit the screen: one size for every display, or one for each display, \
-     comma-separated (2560x1440,1920x1080). The guest takes the window's size in pixels, and \
-     follows it as you resize it. It starts a HiDPI desktop by itself on a display whose window \
-     is at least 3840 pixels wide. On a headless start (reims-ctl start NAME --headless) it is \
+     points, shrunk to fit the screen, or the shape it keeps, WIDTH:HEIGHT: one for every \
+     display, or one for each display, comma-separated (2560x1440,16:9). The guest takes the \
+     window's size in pixels, and follows it as you resize it. It starts a HiDPI desktop by \
+     itself on a display whose window is at least 3840 pixels wide. A shape (16:9, 16:10, 4:3, \
+     21:9) keeps every size you drag the window to a whole number of the shape's steps (16:9 \
+     steps by 32x18 pixels), so the image fills the window, opening at the largest size of whole \
+     steps at most 1080 pixels high (16:9 at 1920x1080); a shape whose step is more than 256 \
+     pixels either way is refused. On a headless start (reims-ctl start NAME --headless) it is \
      each display's mode.";
 
 const REFRESH_RATE_HELP: &str = "The one refresh rate, in Hz, such as 60 or 59.94, that each \
@@ -3440,10 +3440,9 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
         .text("stop_timeout")
         .parse()
         .context("shutdown timeout: seconds")?;
-    c.extra_args =
-        shlex::split(&f.text("extra_args")).context("extra QEMU args: unbalanced quotes")?;
+    c.extra_args = crate::vm::split_args(&f.text("extra_args"), "extra QEMU args")?;
     c.extra_env.clear();
-    for kv in shlex::split(&f.text("extra_env")).context("extra environment: unbalanced quotes")? {
+    for kv in crate::vm::split_args(&f.text("extra_env"), "extra environment")? {
         let (k, v) = kv
             .split_once('=')
             .with_context(|| format!("extra environment takes KEY=VALUE, not {kv:?}"))?;
@@ -3817,10 +3816,10 @@ fn draw_usb(
     );
     lines.push(Line::from(""));
     let first_row = lines.len();
-    if rows.is_empty() {
-        lines.push(Line::from(
-            "No USB devices are plugged into this host, other than hubs.",
-        ));
+    // Why none is listed, where QEMU's libusb, which lists them on Windows, can't be loaded.
+    let unlisted = devices.is_empty().then(usb::unlisted).flatten();
+    if rows.is_empty() || unlisted.is_some() {
+        lines.push(Line::from(usb::none_listed(unlisted)));
     }
     let name_w = rows
         .iter()
@@ -3836,7 +3835,9 @@ fn draw_usb(
             name.push('…');
         }
         let notes = r.notes(devices);
-        closed |= r.device.as_ref().is_some_and(|d| !d.usable());
+        // The hint below is for devices QEMU can't open, not for one holding a disk the host uses,
+        // which the guard refuses whatever its driver.
+        closed |= (r.device.as_ref()).is_some_and(|d| !d.usable() && d.holds().is_none());
         let text = format!(
             "{} [{}] {name:<name_w$}  {}{}",
             if i == choice { "›" } else { " " },
@@ -4599,6 +4600,39 @@ mod tests {
         assert_eq!((app.quit, app.restart), (true, Some(exe)));
     }
 
+    /// The create form's macOS versions are those reims-ctl downloads, macOS 11 and later, of
+    /// reims-util's list, newest first and chosen: one below 11 is not offered.
+    #[test]
+    fn the_create_form_offers_macos_11_and_later() {
+        let env = crate::testenv::Env::new("tui-versions");
+        let list = r#"{"event":"done","result":[{"name":"macOS Tahoe 26","slug":"tahoe"},{"name":"macOS Big Sur 11","slug":"big-sur"},{"name":"macOS Catalina 10.15","slug":"catalina"},{"name":"macOS High Sierra 10.13","slug":"high-sierra"}]}"#;
+        let util = crate::testenv::program(
+            &env.root.join("reims-util"),
+            &format!("#!/bin/sh\necho '{list}'\n"),
+        );
+        env.set("REIMS_CTL_UTIL", &util);
+        let mut app = App::with(Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        });
+        // x86-64, the first of the host's two
+        press(&mut app, [KeyCode::Char('n'), KeyCode::Enter]);
+        let f = form(&app);
+        let field = f.fields.iter().find(|f| f.key == "macos").unwrap();
+        let form::Value::Choice { options, .. } = &field.value else {
+            panic!("the macOS version is no choice");
+        };
+        let offered: Vec<_> = options
+            .iter()
+            .map(|(slug, name)| (slug.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            offered,
+            [("tahoe", "macOS Tahoe 26"), ("big-sur", "macOS Big Sur 11")]
+        );
+        assert_eq!(f.choice("macos"), "tahoe");
+    }
+
     #[test]
     fn a_create_that_fails_keeps_its_form_open_with_the_error() {
         // The create and the list it reads again use these VMs, not the user's.
@@ -4888,7 +4922,7 @@ mod tests {
         press(&mut app, [KeyCode::Char('p')]);
         assert!(app.overlay.is_none());
         let said = &app.status.as_ref().unwrap().0;
-        assert_eq!(said, crate::usb::LINUX_ONLY);
+        assert_eq!(said, crate::usb::ONLY);
 
         let mut app = App::with(LINUX);
         app.reload().unwrap();
@@ -5089,6 +5123,52 @@ mod tests {
         let mut vm = Registry::load().unwrap().open("t").unwrap();
         opencore::renew(&mut vm, None, &mut |_| {}).unwrap();
         assert!(draw_lacks(&mut terminal, &mut app).0);
+    }
+
+    /// The edit form's extra QEMU args and extra environment refuse a backslash typed outside
+    /// single quotes, which the shell's quoting would drop from a Windows path.
+    #[test]
+    fn the_edit_form_refuses_a_backslash_outside_single_quotes() {
+        for (key, typed) in [
+            ("extra_args", r"-qmp unix:D:\vms\fe.sock"),
+            ("extra_env", r"VK_DRIVER_FILES=C:\icd\a.json"),
+        ] {
+            let mut app = test_app(vec![vm_row("t")]);
+            app.open_edit();
+            for _ in 0..form(&app).fields.len() {
+                if form(&app).focused_key() == key {
+                    break;
+                }
+                press(&mut app, [KeyCode::Down]);
+            }
+            press(&mut app, typed.chars().map(KeyCode::Char));
+            assert_eq!(form(&app).text(key), typed);
+            let mut vm = vm_row("t").vm.unwrap();
+            let e = apply_edit(&mut vm, form(&app), None).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("backslash outside single quotes"),
+                "{key}: {e:#}"
+            );
+        }
+    }
+
+    /// The edit form shows a VM's saved QEMU args and environment so that saving it unchanged
+    /// keeps them: a word with a backslash, or with quotes of both kinds, shows between single
+    /// quotes, which the form reads back as written.
+    #[test]
+    fn the_edit_form_keeps_saved_words_with_backslashes() {
+        let args = [r"unix:D:\vms\fe.sock", r#"it's "x""#, "a b", r"\\srv\share"];
+        let mut row = vm_row("t");
+        let c = &mut row.vm.as_mut().unwrap().config;
+        c.extra_args = args.map(String::from).to_vec();
+        c.extra_env = [("VK_DRIVER_FILES".to_string(), r"C:\icd\a.json".to_string())].into();
+        let mut app = test_app(vec![row]);
+        app.open_edit();
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.extra_args, args);
+        let driver = vm.config.extra_env.get("VK_DRIVER_FILES");
+        assert_eq!(driver.map(String::as_str), Some(r"C:\icd\a.json"));
     }
 
     /// A VM's edit form offers its disk's controller as its next start has it, and saves the one

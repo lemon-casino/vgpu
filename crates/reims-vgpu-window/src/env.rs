@@ -3,6 +3,9 @@
 //!
 //! - `REIMS_VGPU_WINDOW_BORDERLESS`: `1`, `true`, `yes` or `on`, in any case, makes each
 //!   window a borderless one that fills its screen. Default: titled windows.
+//! - `REIMS_VGPU_WINDOW_LOCK_ASPECT`: the same switch values lock a titled window's aspect
+//!   ratio to the guest mode when the window has no explicit shape (`ratio_width == 0`). Default:
+//!   freely resizable.
 //! - `REIMS_VGPU_WINDOW_SCREENS`: a comma-separated list of host screen indices (spaces
 //!   allowed): display i opens on the screen the list's i-th entry names. One bad entry unsets
 //!   the whole list. Default: display i on screen i (`screens::pick_screen`).
@@ -26,6 +29,8 @@ use std::sync::OnceLock;
 
 /// The borderless switch's variable.
 pub const BORDERLESS_VAR: &str = "REIMS_VGPU_WINDOW_BORDERLESS";
+/// The aspect ratio lock switch's variable.
+pub const LOCK_ASPECT_VAR: &str = "REIMS_VGPU_WINDOW_LOCK_ASPECT";
 /// The screen list's variable.
 pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
 /// The window implementation's variable (macOS).
@@ -48,6 +53,8 @@ const PLUGIN_RELEASE_ON_LEAVE_VAR: &str = "REIMS_PLUGIN_LOCAL_CAPTURE_SHORTCUT_R
 pub struct Settings {
     /// Borderless windows that fill their screens.
     pub borderless: bool,
+    /// Whether a titled window without an explicit shape keeps the guest mode's aspect ratio.
+    pub lock_aspect: bool,
     /// The host screen of each display, by port; empty when unset.
     pub screens: Vec<usize>,
     /// Which window a display opens on macOS.
@@ -66,6 +73,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             borderless: false,
+            lock_aspect: false,
             screens: Vec::new(),
             window_impl: WindowImpl::AppKit,
             refresh_mhz: None,
@@ -135,6 +143,11 @@ fn parse_screens(value: &str) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// Whether the aspect ratio lock switch is on.
+pub fn parse_lock_aspect(value: Option<&str>) -> bool {
+    value.is_some_and(parse_switch)
+}
+
 /// Whether fixed guest mode is on (`1`, `true`, `yes` or `on`, in any case); default off.
 pub fn parse_fixed_mode(value: Option<&str>) -> bool {
     value.is_some_and(parse_switch)
@@ -153,6 +166,7 @@ pub fn settings() -> &'static Settings {
         let var = |name: &str| std::env::var(name).ok();
         let (borderless, screens) = (var(BORDERLESS_VAR), var(SCREENS_VAR));
         Settings {
+            lock_aspect: parse_lock_aspect(var(LOCK_ASPECT_VAR).as_deref()),
             window_impl: parse_impl(var(IMPL_VAR).as_deref()),
             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
             fixed_mode: parse_fixed_mode(var(FIXED_MODE_VAR).as_deref()),
@@ -186,6 +200,19 @@ mod tests {
         for off in ["0", "false", "no", "off", "2", "enabled", "y"] {
             assert!(!parse(Some(off), None).borderless, "{off:?}");
         }
+    }
+
+    /// Aspect lock is on for 1, true, yes and on, in any case, and off by default
+    #[test]
+    fn aspect_lock_takes_the_usual_words_and_defaults_off() {
+        for on in ["1", "true", "yes", "on", "TRUE", " Yes ", "\tON\n"] {
+            assert!(parse_lock_aspect(Some(on)), "{on:?}");
+        }
+        for off in ["0", "false", "no", "off", "", " ", "maybe"] {
+            assert!(!parse_lock_aspect(Some(off)), "{off:?}");
+        }
+        assert!(!parse_lock_aspect(None));
+        assert!(!Settings::default().lock_aspect);
     }
 
     /// The screen list is comma-separated indices, spaces allowed; one bad entry unsets it

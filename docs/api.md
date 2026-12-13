@@ -55,7 +55,12 @@ Every struct the host fills in, and every struct the library hands out, starts w
   - a `struct_size` above the library's is accepted when every byte past the library's size is
     zero, and is `RVG_ERR_UNSUPPORTED` otherwise. A host built against a newer header then works
     with an older library as long as it leaves the new fields at zero.
-  - `RvgWindowConfig` and `RvgWindowCallbacks` are at their first version.
+  - `RvgWindowCallbacks` is at its first version. `RvgWindowConfig` is at its second: it added
+    `ratio_width` and `ratio_height`, the shape the window keeps, in the first version's padding
+    after `mode_height`, so its size is unchanged, and a host built before them, which zeroes the
+    struct, has windows that resize freely. A ratio whose step is more than
+    `RVG_WINDOW_RATIO_STEP_MAX` (256) pixels either way is `RVG_ERR_INVALID_ARGUMENT` at
+    `rvg_graphics_device_create`.
     `RvgGraphicsDeviceConfig` is at its ninth: the second added `guest_arch`, and a host built
     before it, whose `struct_size` ends before that field, serves an x86-64 guest; the third added
     `doorbell_pages`, and a host built before it maps no doorbell pages; the fourth added
@@ -89,7 +94,7 @@ unknown status as a failure.
 | value | name | when |
 |---|---|---|
 | 0 | `RVG_OK` | |
-| 1 | `RVG_ERR_INVALID_ARGUMENT` | a NULL handle, config or out-pointer where one is needed; a `struct_size` too small; a memory map whose ranges are NULL but counted, overlap, or run past the address space; a refused memory file; a `guest_arch` that is none of `RVG_GUEST_ARCH_*`; a `doorbell_pages` other than 0 or 1; a `display_count` past `RVG_GRAPHICS_DISPLAYS_MAX`, or `display_windows` not given exactly where `window` is (one for each display from 1), or holding NULL; a pool range not in whole 2 MiB, past the address space, overlapping the memory map, or given without `pool_add` and `pool_remove`; a `pool_host_memory` other than 0 or 1, or 1 with a pool on a platform that makes no pool blocks of host memory (macOS, Windows); a doorbell that is not open, or a second one; `read_display`'s destination missing or too short; `read_display_at`'s display at or past the device's count; a pool call on a device without a pool, an address the device asked no add at, a second `pool_added` of one piece, or a `pool_grow` of 0 bytes; a `connected_displays` without bit 0, with a bit at or past the count, on a device of one display or an arm64 guest's; `set_display_connected` on a device without a connected state, of a display at or past the count, of display 0 out, with a `connected` other than 0 or 1, or plugging a display in while the guest has not taken `DISPLAY_CONNECT` |
+| 1 | `RVG_ERR_INVALID_ARGUMENT` | a NULL handle, config or out-pointer where one is needed; a `struct_size` too small; a memory map whose ranges are NULL but counted, overlap, or run past the address space; a refused memory file; a `guest_arch` that is none of `RVG_GUEST_ARCH_*`; a `doorbell_pages` other than 0 or 1; a `display_count` past `RVG_GRAPHICS_DISPLAYS_MAX`, or `display_windows` not given exactly where `window` is (one for each display from 1), or holding NULL; a pool range not in whole 2 MiB, past the address space, overlapping the memory map, or given without `pool_add` and `pool_remove`; a `pool_host_memory` other than 0 or 1, or 1 with a pool on a platform that makes no pool blocks of host memory (macOS, Windows); a doorbell that is not open, or a second one; `read_display`'s destination missing or too short; `read_display_at`'s display at or past the device's count; a pool call on a device without a pool, an address the device asked no add at, a second `pool_added` of one piece, or a `pool_grow` of 0 bytes; a `connected_displays` without bit 0, with a bit at or past the count, on a device of one display or an arm64 guest's; a window config whose ratio steps by more than `RVG_WINDOW_RATIO_STEP_MAX` pixels either way; `set_display_connected` on a device without a connected state, of a display at or past the count, of display 0 out, with a `connected` other than 0 or 1, or plugging a display in while the guest has not taken `DISPLAY_CONNECT` |
 | 2 | `RVG_ERR_UNSUPPORTED` | a larger `struct_size` with non-zero bytes the library does not know |
 | 3 | `RVG_ERR_METAL` | the platform refused the display's texture or its draw (`rvg_graphics_device_read_display`) |
 | 4 | `RVG_ERR_GPU` | the call's GPU work ended with an error |
@@ -358,7 +363,12 @@ beside the power button, a third of its timeout in.
 A host names the guest physical addresses it can give the guest's Shared pool
 (`pool_physical_address`, `pool_physical_length`), 2 MiB-aligned and with no RAM under them, 0 and 0
 for none. The device takes from their start as many as the memory heaps of its GPU device hold,
-every heap summed, rounded up to 2 MiB. Its Shared blocks come from the heap of the first memory
+every heap summed, at most the guest's RAM that `memory_map` holds (the heaps alone without one),
+rounded up to 2 MiB: each block is host-visible memory, the host's RAM on every GPU, which a driver
+may hand out past what the host can spare (on an RTX 2080, 23.7 GiB to an 8 GiB guest with no
+refusal, until the host's OOM killer ended the VM), so past the guest's RAM a take of the pool is
+refused, where a Mac would page (docs/accuracy-ledger.md, "The guest's host-memory bound"). Its Shared blocks come from
+the heap of the first memory
 type with `HOST_VISIBLE` and `HOST_CACHED` that a buffer of the device's usage can use, the first
 with `HOST_COHERENT` too where there is one, but a heap's size is how the driver accounts for
 memory, not the most it allocates: on an AMD
@@ -369,7 +379,8 @@ runtime takes Shared blocks until the driver refuses one. The bound is the heaps
 budget moves with what other processes hold, and RAM is bounded at each block's take. Where the
 heaps hold more than the addresses given, the range stops at their end and the device logs a warning
 once; where the GPU answers no heap, the guest has no pool. The device logs the range it took, the
-addresses it was given and the heaps' total once, at its creation; a device with no pool, whether
+addresses it was given, the heaps' total and the guest's RAM once, at its creation; a device with
+no pool, whether
 it was given no addresses, its GPU answers no heap or a Windows host has an arm64 guest, logs one
 warning there instead, which says why (`pool: the guest has no Shared pool: ...`).
 `rvg_graphics_device_pool_range` answers the range it took, 0 and 0 for none, and the host reserves
@@ -440,6 +451,48 @@ failed commit leaves the bit untaken, and the guest drives display 0 alone), and
 the region's memfd, touched on demand; either stays to the device's release, so a vCPU that
 reaches the old mapping between a close and its unmap reads memory still the device's.
 
+### The scanout's watch
+
+A display's window draws the guest's scanout again at a refresh only where the host's dirty log
+of the scanout's pages says the guest wrote them since the refresh before: the device asks
+`scanout_written` with the scanout's BAR (`RVG_GRAPHICS_PCI_BAR_REGION`, or
+`RVG_GRAPHICS_PCI_BAR_SCANOUTS` for display 1 and up on a device with a connected state), offset
+and length at each refresh while the window shows the scanout. The guest's scanout shows there
+at boot, until the guest's accelerator first presents (the firmware's and the kernel's
+framebuffer), and for the whole session where WindowServer composites in software (x86-64
+Recovery and the installer, a boot before the guest's bundle is installed);
+without the log the window would read the whole scanout at every refresh, 29.7 MB at 3648 x
+2038, which on a discrete GPU is a copy of the scanout into its own memory each time.
+- **A watch runs only while the window shows the scanout.** The first ask starts it, and the host
+  its log, and answers true; the device ends it (`length` 0) once the window shows a presented
+  surface, the display's panel goes off or the guest blanks its scanout, and the host stops its
+  log there, so an accelerated desktop's refreshes keep none. A display with no window keeps no
+  watch. The host ends every watch as it releases the device.
+- **True where the host cannot tell.** A host whose hypervisor tracks no writes (QEMU under WHPX,
+  whose log marks every page written) answers true at every ask, and its window draws the
+  scanout at every refresh, as a host without the function does (a table built before it, whose
+  `struct_size` ends before it). False is only a log that saw no write.
+- **The refresh thread, non-blocking.** The display's refresh thread asks, with no lock of the
+  library's held, and posts the display's `VBLANK` after it, so the answer must come at once. QEMU
+  reads its log under the BQL on its main loop: the callback answers with what the main loop's
+  last take found, and queues the next take, so a write shows one refresh later than a log taken
+  in the call would show it.
+- **QEMU's log.** `reims-graphics-pci` keeps `DIRTY_MEMORY_VGA` logging on a BAR's memory
+  (`memory_region_set_log`) while a watch over it runs, and takes the log of each BAR once a take,
+  over every watched span there (`memory_region_snapshot_and_clear_dirty`, which clears 64 target
+  pages around the range it is given), as QEMU's VGA does, in whole pages of the host's size (HVF
+  write-protects the cleared range and asserts on any other). A span counts as written at the
+  take after it is new, after the log starts and after the BAR moves or is mapped, where the log
+  may have missed a write (HVF maps a new range writable). Each log's stop logs one line per BAR:
+  how long it ran, its takes, the host pages they found written, and the BAR's page count, which
+  bounds what the log's start costs under HVF. The stop reads nothing of the log: a walk of the
+  BAR's bitmap there held the main loop 1.5 ms on the 1 GiB BAR 2 as the desktop's first presented
+  surface showed (measured under KVM). While a watch runs,
+  KVM write-protects each page the take cleared, and the guest's next write to it faults once in
+  the kernel; HVF write-protects all of the BAR at the start and exits to QEMU at the first write
+  of each page, then again at a written scanout page after each take; TCG takes the first store
+  to each such page through its slow path.
+
 ## 2. The C header
 
 The header has every function, type, callback typedef and constant, with the thread and
@@ -449,7 +502,7 @@ Objective-C.
 
 | group | items |
 |---|---|
-| constants | the status codes; the PCI facts (`RVG_GRAPHICS_PCI_VENDOR_ID` 0x1234, `_DEVICE_ID` 0x5247, `_CLASS` 0x380, `RVG_GRAPHICS_PCI_BAR_REGISTERS` 0, `RVG_GRAPHICS_REGISTERS_SIZE` 4096, `RVG_GRAPHICS_MSIX_OFFSET` 2048, `RVG_GRAPHICS_MSIX_VECTORS` 1, `RVG_GRAPHICS_PCI_BAR_REGION` 2, `RVG_GRAPHICS_PCI_BAR_DOORBELLS` 4, `RVG_GRAPHICS_DOORBELLS_SIZE` 4 MiB, `RVG_GRAPHICS_DOORBELL_PAGE_SIZE` 16 KiB, `RVG_GRAPHICS_DOORBELL_PAGES` 256); `RVG_GRAPHICS_DISPLAYS_MAX` 4; the doorbell (`RVG_GRAPHICS_REG_DOORBELL`, `RVG_GRAPHICS_DOORBELL_CONTROL`); `RVG_GRAPHICS_ALLOCATIONS_OFFSET`; `RVG_GUEST_ARCH_X86_64` 0 and `RVG_GUEST_ARCH_ARM64` 1; `RVG_WINDOW_BUTTON_*`, `RVG_WINDOW_SCROLL_PHASE_*`, `RVG_WINDOW_SCROLL_MOMENTUM_*` |
+| constants | the status codes; the PCI facts (`RVG_GRAPHICS_PCI_VENDOR_ID` 0x1234, `_DEVICE_ID` 0x5247, `_CLASS` 0x380, `RVG_GRAPHICS_PCI_BAR_REGISTERS` 0, `RVG_GRAPHICS_REGISTERS_SIZE` 4096, `RVG_GRAPHICS_MSIX_OFFSET` 2048, `RVG_GRAPHICS_MSIX_VECTORS` 1, `RVG_GRAPHICS_PCI_BAR_REGION` 2, `RVG_GRAPHICS_PCI_BAR_DOORBELLS` 4, `RVG_GRAPHICS_DOORBELLS_SIZE` 4 MiB, `RVG_GRAPHICS_DOORBELL_PAGE_SIZE` 16 KiB, `RVG_GRAPHICS_DOORBELL_PAGES` 256); `RVG_GRAPHICS_DISPLAYS_MAX` 4; the doorbell (`RVG_GRAPHICS_REG_DOORBELL`, `RVG_GRAPHICS_DOORBELL_CONTROL`); `RVG_GRAPHICS_ALLOCATIONS_OFFSET`; `RVG_GUEST_ARCH_X86_64` 0 and `RVG_GUEST_ARCH_ARM64` 1; `RVG_WINDOW_BUTTON_*`, `RVG_WINDOW_SCROLL_PHASE_*`, `RVG_WINDOW_SCROLL_MOMENTUM_*`; `RVG_WINDOW_RATIO_STEP_MAX` 256 |
 | status | `rvg_status_message` |
 | the process's exit | `rvg_quiesce_for_exit` |
 | the process's degradation counts | `rvg_write_counts` |
@@ -586,6 +639,7 @@ returns. The library logs through the `log` crate; a Rust host installs its own 
 | `cursor_glyph`, `cursor_show`, `cursor_move` (display 0's), and `cursor_glyph_at`, `cursor_show_at`, `cursor_move_at` (each display's from 1, named) | the display thread: one serial worker for the whole process (after 5 s idle it exits, and the next callback starts a new one) | every display callback of the process: one at a time | the order the device's control thread took the guest's cursor and display power commands, of every display, and its resets |
 | `pool_add` | the device's pool thread, `reims-vgpu.graphics-pool`, with no lock of the library's held; never inside a call of the host's but `rvg_graphics_device_snapshot_load`, which calls it on the calling thread for each piece it takes again; it must not wait for a lock the host holds while it calls the device (QEMU queues the add for its main loop) | one at a time | the order the device places the pieces, each before its `pool_remove`; not called once the release has closed the pool, at its start; a call the pool thread began before that may still be running, and the release waits for it; the host answers each with `rvg_graphics_device_pool_added` once the guest's address space has it |
 | `pool_remove` | the device's pool thread, `reims-vgpu.graphics-pool`, before it gives the piece's block back to its block source, with no lock of the library's held; never inside a call of the host's; it must not wait for a lock the host holds while it calls the device | nothing | once a piece, after its `pool_add`; not called once the release has closed the pool, at its start; a call the pool thread began before that may still be running, and the release waits for it; the host answers with `rvg_graphics_device_pool_removed` once the piece is out of the guest's address space and no thread of its own touches it, and the device gives the block back, which the source may free, only then |
+| `scanout_written` | a display's refresh thread, `reims-vgpu.graphics-refresh` (display 0's) and `reims-vgpu.graphics-refresh-<i>` (display i's from 1), at a refresh while the display's window shows its scanout, with no lock of the library's held; never inside a call of the host's; it must not block, since the display's `VBLANK` follows it (QEMU answers from its main loop's last take of the log, and queues the next) | nothing: the displays' threads may call at once, each for its own display | one ask a refresh, each watch's asks after its start and before its end (`length` 0); none once the release has ended the device's threads ("The scanout's watch", section 1) |
 | a window's `pointer`, `wheel`, `key`, `close`, `scroll` | on macOS the process's main thread, where AppKit runs; on Linux and Windows the library's thread `reims-vgpu.ui`; never inside a call of the host's | every window callback of the process: one at a time | the order the events arrived; `wheel` and `scroll` are not called for scrolling the guest's own devices take (an x86-64 guest whose kext has its mouse up, from its start to its next reset), which the device sends the guest instead, at 10 points a line where the window reports lines (Linux, Windows) |
 | `destroy` (each table) | the device's: once its threads have ended, after their last callback, possibly on one of them after the release has returned; the window's: once the release has closed the window, on the releasing thread or, while a window callback runs, the window's thread once it returns; either, on the caller's thread, in a refused create | nothing | once, after every call of its table |
 

@@ -20,9 +20,11 @@
 //! **Scanout.** `SET_SCANOUT` names the pixels the display shows, in the scanout's room of the
 //! region (`RGFX_SCANOUT_SPAN` bytes at `RGFX_ALLOCATIONS_OFFSET`, before the processes' blocks,
 //! so the display never shows a process's memory); the screen reads them in place. It shows them
-//! again at each refresh while the guest has a scanout ([`Screen::present`], which `refresh`
-//! calls), as the guest may have written them since. A reset of the device keeps the scanout
-//! (`device`'s module doc); only `SET_SCANOUT` changes it.
+//! again at a refresh while it shows the scanout ([`Screen::shows_scanout`]) where the host's dirty
+//! log of the scanout's pages says the guest wrote them since the refresh before
+//! (`device::Host::scanout_written`; a host with no log says so at every refresh), through
+//! [`Screen::present`], which `refresh` calls. A reset of the device keeps the scanout (`device`'s
+//! module doc); only `SET_SCANOUT` changes it.
 //!
 //! **Cursor.** `SET_CURSOR` copies the guest's image, premultiplied BGRA8, out of the region,
 //! and hands the screen straight-alpha RGBA ([`straight_rgba`]); `MOVE_CURSOR` tells it where the
@@ -139,9 +141,30 @@ pub fn offered_in_room(mode: Mode, count: u32) -> Mode {
 /// ([`ScanoutRoom::fitted`]) or the scanout fits it, else the largest mode of `mode`'s ratio
 /// that fits.
 pub fn offered_in(mode: Mode, room: ScanoutRoom) -> Mode {
+    offered_in_shaped(mode, room, None)
+}
+
+/// [`offered_in`] for a display whose window keeps a shape of `step` pixels (its step: width,
+/// then height; [`Screen::shape_step`]), where it keeps one: `mode`, a whole number of steps,
+/// itself where it fits as [`offered_in`] says, else the largest whole number of steps whose
+/// scanout fits, one step at least.
+pub fn offered_in_shaped(mode: Mode, room: ScanoutRoom, step: Option<(u32, u32)>) -> Mode {
     let (fitted, room) = (room.fitted, room.bytes);
     if !fitted || laid_out(mode.width, mode.height) <= room {
         return mode;
+    }
+    if let Some((sw, sh)) = step.filter(|&(sw, sh)| sw > 0 && sh > 0) {
+        let fits = |steps: u32| laid_out(sw * steps, sh * steps) <= room;
+        let mut steps = mode.width / sw;
+        while steps > 1 && !fits(steps) {
+            steps -= 1;
+        }
+        let steps = steps.max(1);
+        return Mode {
+            width: sw * steps,
+            height: sh * steps,
+            ..mode
+        };
     }
     let (w, h) = (u64::from(mode.width.max(1)), u64::from(mode.height.max(1)));
     // The height of a mode `width` wide at `mode`'s ratio, rounded down to even.
@@ -259,7 +282,25 @@ pub fn offered_modes_in(
     room: ScanoutRoom,
     scale_told: bool,
 ) -> Vec<Mode> {
-    let first = offered_in(mode, room);
+    offered_modes_shaped_in(mode, rates, room, scale_told, None)
+}
+
+/// [`offered_modes_in`] for a display whose window keeps a shape of `step` pixels, where it
+/// keeps one ([`Screen::shape_step`]): every mode is a whole number of steps, so each is of the
+/// shape exactly and the window's image fills its place at any of them. The first is
+/// [`offered_in_shaped`]'s; a smaller mode is the largest whole number of steps at most its
+/// step's fraction of the first mode's width, and the larger mode the largest at most
+/// [`LARGER_MODE_STEP`] of it, each kept or left out as [`offered_modes`] says. Without a shape,
+/// [`offered_modes_in`]'s.
+pub fn offered_modes_shaped_in(
+    mode: Mode,
+    rates: &[u32],
+    room: ScanoutRoom,
+    scale_told: bool,
+    step: Option<(u32, u32)>,
+) -> Vec<Mode> {
+    let step = step.filter(|&(sw, sh)| sw > 0 && sh > 0);
+    let first = offered_in_shaped(mode, room, step);
     let mut modes = vec![first];
     let (w, h) = (u64::from(first.width), u64::from(first.height));
     if w == 0 || h == 0 {
@@ -267,9 +308,7 @@ pub fn offered_modes_in(
     }
     let room = room.bytes;
     for (numerator, denominator) in SMALLER_MODE_STEPS {
-        let width = (w * numerator / denominator) & !15;
-        let height = (width * h / w) & !1;
-        let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+        let Some((width, height)) = sized_at(w * numerator / denominator, first, step) else {
             continue;
         };
         let (longer, shorter) = (width.max(height), width.min(height));
@@ -295,7 +334,7 @@ pub fn offered_modes_in(
         }));
     }
     let dense = scale_told && first.scale_120ths > DENSE_ABOVE_120THS;
-    if let Some(larger) = larger_mode(first, room).filter(|_| dense)
+    if let Some(larger) = larger_mode(first, room, step).filter(|_| dense)
         && (sizes.len() + 1) * (rates.len() + 1) <= MODES_MAX
     {
         modes.push(larger);
@@ -307,21 +346,33 @@ pub fn offered_modes_in(
     modes
 }
 
+/// The size of a mode other than its first a display offers, for a width of `width` pixels:
+/// where its window keeps a shape of `step` pixels, the largest whole number of steps at most
+/// that wide (`None` below one step); otherwise `width` rounded down to a multiple of 16, and
+/// `first`'s ratio of that width rounded down to even. `None` where a side is past `u32`.
+fn sized_at(width: u64, first: Mode, step: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    if let Some((sw, sh)) = step {
+        let steps = u32::try_from(width / u64::from(sw)).ok()?;
+        return (steps > 0).then(|| (sw.saturating_mul(steps), sh.saturating_mul(steps)));
+    }
+    let (w, h) = (u64::from(first.width.max(1)), u64::from(first.height));
+    let width = width & !15;
+    let height = (width * h / w) & !1;
+    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+}
+
 /// The mode larger than `first` a display offers on a screen above 1x ([`offered_modes`]): its
 /// width [`LARGER_MODE_STEP`] of `first`'s, rounded down to a multiple of 16, and its height
-/// `first`'s ratio of that width, rounded down to even, as a smaller mode's are, at `first`'s
-/// rate and scale; `None` where it is no larger than `first` each way (a first mode under 48
+/// `first`'s ratio of that width, rounded down to even, as a smaller mode's are, or where its
+/// window keeps a shape of `step` pixels the largest whole number of steps at most that wide
+/// ([`sized_at`]), at `first`'s rate and scale; `None` where it is no larger than `first` each way (a first mode under 48
 /// pixels wide) or its scanout misses the display's `room` ([`laid_out`]).
-fn larger_mode(first: Mode, room: u64) -> Option<Mode> {
-    let (w, h) = (u64::from(first.width), u64::from(first.height));
-    if w == 0 || h == 0 {
+fn larger_mode(first: Mode, room: u64, step: Option<(u32, u32)>) -> Option<Mode> {
+    let w = u64::from(first.width);
+    if w == 0 || first.height == 0 {
         return None;
     }
-    let width = (w * LARGER_MODE_STEP.0 / LARGER_MODE_STEP.1) & !15;
-    let height = (width * h / w) & !1;
-    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
-        return None;
-    };
+    let (width, height) = sized_at(w * LARGER_MODE_STEP.0 / LARGER_MODE_STEP.1, first, step)?;
     (width > first.width && height > first.height && laid_out(width, height) <= room).then_some(
         Mode {
             width,
@@ -466,14 +517,31 @@ pub trait Screen: Send + Sync + 'static {
         None
     }
 
+    /// The step, in pixels (width, then height), of the shape the screen's window keeps, where it
+    /// keeps one (`reims-vgpu-window`'s `geometry::Shape`): [`Screen::mode`] is then a whole
+    /// number of steps, and so is every other mode the display offers
+    /// ([`offered_modes_shaped_in`]). Asked with [`Screen::mode`]. None by default: the window
+    /// resizes freely.
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     /// The guest set the pixels the display shows, or blanked it (`None`). The screen shows
-    /// them at once, and then at each refresh ([`Screen::present`]), across the device's resets,
-    /// until the guest sets others.
+    /// them at once, and then at each refresh that finds them written ([`Screen::present`]),
+    /// across the device's resets, until the guest sets others.
     fn scanout(&self, scanout: Option<Scanout>);
 
-    /// A refresh while the guest has a scanout: the screen shows its pixels again, as the guest
-    /// may have written them since, where it shows the scanout and not something of the host's
-    /// in its place.
+    /// Whether a refresh would show the scanout again: the screen shows the guest's scanout, not
+    /// something of the host's in its place (a presented surface), and its panel is on. Asked at
+    /// each refresh while the guest has a scanout; only while it answers true does the device ask
+    /// the host whether the guest wrote the scanout (`device::Host::scanout_written`), so a screen
+    /// that shows something else costs the host no dirty log. True by default.
+    fn shows_scanout(&self) -> bool {
+        true
+    }
+
+    /// A refresh while the screen shows the scanout ([`Screen::shows_scanout`]) and the host's log
+    /// says the guest wrote it since the refresh before: the screen shows its pixels again.
     fn present(&self);
 
     /// The guest set its cursor image, or removed it (`None`).
@@ -500,6 +568,11 @@ impl Screen for FixedScreen {
     }
 
     fn scanout(&self, _scanout: Option<Scanout>) {}
+
+    /// It shows nothing, so the device keeps no watch of its scanout.
+    fn shows_scanout(&self) -> bool {
+        false
+    }
 
     fn present(&self) {}
 
@@ -607,6 +680,80 @@ mod tests {
         assert!(!room.holds(room.start + room.bytes - 4, 8));
         assert!(laid_out(6016, 3384) <= room.bytes);
         assert!(laid_out(7680, 4320) > room.bytes);
+    }
+
+    /// A display whose window keeps a shape offers whole numbers of the shape's step alone: its
+    /// first mode, each smaller mode (the largest whole steps at most its step's fraction of the
+    /// first's width), the larger one on a dense screen, at every rate and in every room, so a
+    /// mode the guest picks in its Displays settings is of the window's shape exactly
+    #[test]
+    fn a_shaped_display_offers_whole_steps_alone() {
+        let mode = |width, height| Mode {
+            width,
+            height,
+            refresh_mhz: 120_000,
+            scale_120ths: 240,
+        };
+        let sizes = |modes: &[Mode]| -> Vec<(u32, u32)> {
+            let mut sizes: Vec<_> = modes.iter().map(|m| (m.width, m.height)).collect();
+            sizes.dedup();
+            sizes
+        };
+        let modes = offered_modes_shaped_in(
+            mode(1920, 1080),
+            &[],
+            ScanoutRoom::split(0, 1),
+            true,
+            Some((32, 18)),
+        );
+        assert_eq!(
+            sizes(&modes),
+            [
+                (1920, 1080),
+                (1664, 936),
+                (1504, 846),
+                (1440, 810),
+                (1280, 720),
+                (2560, 1440)
+            ]
+        );
+        for (step, first) in [
+            ((32, 18), (3840, 2160)),
+            ((16, 10), (2880, 1800)),
+            ((16, 12), (2048, 1536)),
+            ((128, 54), (3840, 1620)),
+            ((112, 48), (2464, 1056)),
+            ((144, 256), (1152, 2048)),
+            ((32, 18), (7680, 4320)),
+        ] {
+            for room in [
+                ScanoutRoom::split(0, 1),
+                ScanoutRoom::split(0, 4),
+                ScanoutRoom::connected(2),
+            ] {
+                let modes = offered_modes_shaped_in(
+                    mode(first.0, first.1),
+                    &[60_000, 50_000],
+                    room,
+                    true,
+                    Some(step),
+                );
+                for m in &modes {
+                    let steps = m.width / step.0;
+                    assert!(steps > 0, "{step:?} {m:?}");
+                    assert_eq!((m.width, m.height), (step.0 * steps, step.1 * steps));
+                    assert!(
+                        laid_out(m.width, m.height) <= room.bytes,
+                        "{m:?} in {room:?}"
+                    );
+                }
+            }
+        }
+        // Without a shape: as before.
+        assert_eq!(
+            offered_modes_shaped_in(mode(1920, 1080), &[], ScanoutRoom::split(0, 1), true, None),
+            offered_modes(mode(1920, 1080), &[], 1, true)
+        );
     }
 
     /// Display 0 of a device with a connected state offers what one display offers, an 8K

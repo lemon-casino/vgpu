@@ -278,49 +278,118 @@ pub fn may_be_qemu(_pid: i32) -> bool {
 /// Runs `cmd` detached, its standard input empty and its output and errors into `log`, and
 /// returns once it runs: in a session of its own, so closing the terminal does not end it, and
 /// reparented away from this process by a double fork, so a process that stays open never holds
-/// it as a zombie once it exits.
-pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<()> {
+/// it as a zombie once it exits. The first fork's child sends this process the pid of the second,
+/// which runs `cmd`, before it exits, so the [`Detached`] it returns tells when `cmd` ends.
+pub fn spawn_detached(mut cmd: Command, log: std::fs::File) -> io::Result<Detached> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     cmd.stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    // SAFETY: only async-signal-safe calls between fork and exec: setsid, fork, _exit.
+    // Both ends close on exec, so `cmd` holds neither.
+    let (mut pids, tell) = std::io::pipe()?;
+    let fd = tell.as_raw_fd();
+    // SAFETY: only async-signal-safe calls between fork and exec: setsid, fork, write, _exit.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
             match libc::fork() {
                 -1 => Err(io::Error::last_os_error()),
                 0 => Ok(()),
-                _ => libc::_exit(0),
+                pid => {
+                    let b = pid.to_ne_bytes();
+                    libc::write(fd, b.as_ptr().cast(), b.len());
+                    libc::_exit(0)
+                }
             }
         });
     }
     let mut child = cmd.spawn()?;
     let _ = child.wait();
-    Ok(())
+    // Its pid is in the pipe once the first child has exited; with this end closed, a pipe it
+    // wrote nothing to reads empty.
+    drop(tell);
+    let mut b = [0; 4];
+    let pid = pids.read_exact(&mut b).ok().map(|_| i32::from_ne_bytes(b));
+    Ok(Detached { pid })
 }
 
-/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): the 10 s
-/// floor, which covers twice [`QEMU_EXIT_MEASURED`] ([`super::follows_the_measured_exit`]).
-pub const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// A process [`spawn_detached`] ran.
+pub struct Detached {
+    /// Its pid, where the first fork's child sent it.
+    pid: Option<i32>,
+}
 
-/// The longest QEMU took to end on Linux, from the guest's shutdown to the process's end.
-/// **Measured** on a Radeon 780M, 2026-11-20: 0.44 s, a macOS 26.7.2 guest stopped after Safari
-/// ran a WebGL page. Not measured on macOS hosts.
+impl Detached {
+    /// Whether it has ended: no process has its pid, or, on Linux, the process is a zombie its
+    /// new parent has not collected yet. Never where its pid did not come.
+    ///
+    /// A pid that the process's new parent has collected, and that the system has given to
+    /// another process since, reads as not ended: a start then waits for QEMU's pid file as long
+    /// as it did before it watched the process (`PID_FILE_WAIT`, in `crate::runtime`), and never
+    /// takes a QEMU that runs for one that exited.
+    pub fn ended(&self) -> bool {
+        self.pid.is_some_and(|p| gone(p) || zombie(p))
+    }
+}
+
+/// Whether process `pid` has ended and waits, a zombie, for its parent to collect it: its state
+/// in `/proc/PID/stat`, the field after its name in parentheses, is `Z`.
+#[cfg(target_os = "linux")]
+fn zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// Whether process `pid` is a zombie: not told here, where a process that ended counts as ended
+/// once its parent has collected it ([`gone`]).
+#[cfg(not(target_os = "linux"))]
+fn zombie(_pid: i32) -> bool {
+    false
+}
+
+/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): QEMU's
+/// bounded exit ([`super::qemu_exit_bound`]) with [`QEMU_EXIT_MEASURED`], 18.95 s, rounded up to
+/// the second: 19 s. The same on macOS, whose QEMU waits as Linux's at its exit, and where
+/// neither the flush nor the exit is measured.
+pub const QUIT_WAIT: std::time::Duration =
+    whole_seconds_up(super::qemu_exit_bound(QEMU_EXIT_MEASURED));
+
+/// `d` rounded up to the whole second.
+const fn whole_seconds_up(d: std::time::Duration) -> std::time::Duration {
+    if d.subsec_nanos() == 0 {
+        d
+    } else {
+        std::time::Duration::from_secs(d.as_secs().saturating_add(1))
+    }
+}
+
+/// The longest QEMU took to end on Linux, from the guest's shutdown to the process's end: the
+/// rest of QEMU's exit past its bounded waits ([`super::qemu_exit_bound`]). **Measured** on a
+/// Radeon 780M, 2026-11-20: 0.44 s, a macOS 26.7.2 guest stopped after Apple's browser ran a
+/// WebGL page. Not measured on macOS hosts.
 pub const QEMU_EXIT_MEASURED: std::time::Duration = std::time::Duration::from_millis(440);
 
-const _: () = assert!(super::follows_the_measured_exit(
-    QUIT_WAIT,
-    QEMU_EXIT_MEASURED
-));
+const _: () = assert!(super::covers_qemu_exit(QUIT_WAIT, QEMU_EXIT_MEASURED));
 
-/// The ways a stop ends a QEMU that QMP's `quit` did not, in order, each with what the stop says
-/// once QEMU is gone: SIGTERM, then SIGKILL.
+/// The ways a stop ends a QEMU that QMP's `quit` did not, in order: SIGTERM, which QEMU takes as a
+/// `quit`, then SIGKILL.
 pub const ENDS: &[super::End] = &[
-    (sigterm, "powered off (SIGTERM)"),
-    (sigkill, "killed (SIGKILL)"),
+    super::End {
+        send: sigterm,
+        said: "powered off (SIGTERM)",
+        quits: true,
+    },
+    super::End {
+        send: sigkill,
+        said: "killed (SIGKILL)",
+        quits: false,
+    },
 ];
 
 fn sigterm(pid: i32) {

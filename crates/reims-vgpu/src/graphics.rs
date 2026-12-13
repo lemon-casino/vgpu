@@ -3,9 +3,10 @@
 //!
 //! The device's region (BAR 2) is made here and shared: the device takes the guest's commands
 //! from its rings, and the window's sink imports the region's pages under the scanout as a
-//! no-copy buffer on the Vulkan platform and blits the scanout out of it into each drawable, on
-//! the GPU, with no copy on the CPU (`sink`). The buffer's deallocator holds the region, so it stays mapped until
-//! the GPU has let the buffer go, after the device and the window.
+//! no-copy buffer on the Vulkan platform and draws the scanout from it into each drawable by a
+//! render pass, on the GPU, with no copy on the CPU (`sink`). The buffer's deallocator holds the
+//! region, so it stays mapped until the GPU has let the buffer go, after the device and the
+//! window.
 //!
 //! **The window** ([`WindowScreen`]) is a display window of `reims-vgpu-window` that keeps its size
 //! (`WindowConfig::keeps_its_size`): the guest follows it. It opens sized for the config's mode,
@@ -182,9 +183,11 @@ use crate::window::WindowLink;
 
 mod answers;
 mod av1;
+mod cb_times;
 mod color;
 mod compile;
 mod completion;
+mod copy_counts;
 mod create_waits;
 mod decode;
 #[cfg(any(target_os = "linux", windows))]
@@ -253,6 +256,23 @@ pub type GraphicsRouteDoorbellFn = Arc<dyn Fn(u64, u32, Option<RawDoorbell>) -> 
 /// at `page` another route holds replaces that one. Called as [`GraphicsRouteDoorbellFn`] is.
 pub type GraphicsRouteDoorbellPageFn =
     Arc<dyn Fn(u64, u32, u32, Option<RawDoorbell>) -> bool + Send + Sync>;
+
+/// `(display, span)`: with `Some((offset, length))`, whether the guest may have written any of the
+/// `length` bytes at region offset `offset` (display `display`'s scanout: in BAR 2, or in BAR 5
+/// from `RGFX_SCANOUTS_OFFSET`) since the display's last ask, from the host's dirty log of those
+/// pages (QEMU: `DIRTY_MEMORY_VGA` over the scanout's BAR, as QEMU's VGA keeps). The display's
+/// window draws the scanout again at a refresh only where it answers true. The first ask of a
+/// watch starts the host's log and answers true, as does an ask the host cannot tell (QEMU under
+/// WHPX, which tracks no writes); false is a log that saw no write. With `None`, the display's
+/// watch ends, and the host stops its log: the device asks it once the window shows a presented
+/// surface or its panel is off, or the guest blanks the scanout, so an accelerated desktop's
+/// refreshes keep no log, and asks again, starting a new watch, once the window shows the
+/// scanout again. The host ends every watch as the device is released. Called on the display's
+/// refresh thread (`reims-vgpu.graphics-refresh`, `reims-vgpu.graphics-refresh-<i>` for display
+/// `i` from 1), with no lock held that a function of the device's waits for; it must not block
+/// (QEMU takes the log on its main loop, so its answer is the log as the refresh before left it).
+/// Without it, the window draws the scanout again at every refresh while it shows it.
+pub type ScanoutWrittenFn = Arc<dyn Fn(u32, Option<(u64, u64)>) -> bool + Send + Sync>;
 
 /// Whether the device offers `DOORBELL_ASKS`, on which it routes its queues' plain doorbells to
 /// the host ([`GraphicsCallbacks::route_doorbell`]): where the host gives the route function, on
@@ -324,6 +344,10 @@ pub struct GraphicsCallbacks {
     pub pool_add: Option<PoolAddFn>,
     /// Unmaps a piece of the pool ([`PoolRemoveFn`]); needed with [`GraphicsConfig::pool`].
     pub pool_remove: Option<PoolRemoveFn>,
+    /// Answers whether the guest wrote a display's scanout since its last ask
+    /// ([`ScanoutWrittenFn`]). Without it, every refresh draws the scanout again while the window
+    /// shows it.
+    pub scanout_written: Option<ScanoutWrittenFn>,
 }
 
 /// A graphics device's config.
@@ -349,9 +373,11 @@ pub struct GraphicsConfig {
     /// 16 KiB for a guest that takes `RGFX_FEATURE_PAGES_16K`); `None` keeps each surface's GPU
     /// view a copy of its pages in the region. On a GPU that shares the CPU's memory the device
     /// answers `recommendedMaxWorkingSetSize` from the RAM the map holds (`device_info`'s
-    /// `lane_working_set`). The pages stay the guest's RAM, mapped, while the device lives and
-    /// after it, as [`MemoryMap::push_with_file`] says: a host that discards guest RAM (a
-    /// balloon, hot-unplug) gives none.
+    /// `lane_working_set`). The host memory the GPU's device holds for the guest beside the map
+    /// is at most the RAM the map holds (`ApiPlatform::limit_host_memory`), and unbounded with
+    /// none. The pages stay the guest's RAM, mapped, while the device lives and after it, as
+    /// [`MemoryMap::push_with_file`] says: a host that discards guest RAM (a balloon,
+    /// hot-unplug) gives none.
     pub memory_map: Option<MemoryMap>,
     /// The guest's architecture, which the device's answer of `isFramebufferReadSupported` follows
     /// (`device_info`'s `lane_flags`).
@@ -365,9 +391,10 @@ pub struct GraphicsConfig {
     /// The guest physical addresses the host can give the guest's Shared pool, with no RAM
     /// under them, which the device fills with blocks as the pool grows (`crate::pool`); `None`
     /// is no pool. The device takes from their start as many as its GPU's memory heaps hold,
-    /// every heap summed ([`PoolConfig::sized`]), at most all of them, and none where the GPU
-    /// answers no heap: [`GraphicsDevice::pool_range`] answers the range it took, which the host
-    /// keeps free for the device's life. Given, it needs [`GraphicsCallbacks::pool_add`] and
+    /// every heap summed, at most the guest's RAM that [`Self::memory_map`] holds, the heaps alone
+    /// without a map ([`PoolConfig::sized`]), at most all of them, and none where the GPU answers
+    /// no heap: [`GraphicsDevice::pool_range`] answers the range it took, which the host keeps
+    /// free for the device's life. Given, it needs [`GraphicsCallbacks::pool_add`] and
     /// `pool_remove`, a range [`PoolConfig::is_valid`] takes, and none of
     /// [`Self::memory_map`]'s ranges overlapping it: otherwise [`Error::InvalidArgument`].
     pub pool: Option<PoolConfig>,
@@ -538,20 +565,21 @@ fn pool_host(config: &GraphicsConfig) -> Result<Option<(PoolConfig, PoolHost)>, 
 }
 
 /// The range the device's pool takes of `room`, the addresses the host can give it, on a GPU
-/// whose memory heaps hold `heaps` bytes, every heap summed ([`PoolConfig::sized`]), with a
-/// warning where the room holds less than the heaps, and the range stops at the room's end; the
-/// device's start line gives it with the room's size and its blocks' form ([`PoolMemory`]). `None`,
-/// and no pool, where the GPU answers no heap, which the device's line of no pool says
-/// ([`no_pool`]).
-fn pool_range(room: PoolConfig, heaps: u64) -> Option<PoolConfig> {
-    let range = room.sized(heaps)?;
-    if range.physical_length < heaps {
+/// whose memory heaps hold `heaps` bytes, every heap summed, for a guest of `guest_ram` bytes of
+/// RAM where the host says ([`PoolConfig::sized`]: the heaps, at most the guest's RAM), with a
+/// warning where the room holds less, and the range stops at the room's end; the device's start
+/// line gives it with the room's size and its blocks' form ([`PoolMemory`]). `None`, and no pool,
+/// where the GPU answers no heap, which the device's line of no pool says ([`no_pool`]).
+fn pool_range(room: PoolConfig, heaps: u64, guest_ram: Option<u64>) -> Option<PoolConfig> {
+    let range = room.sized(heaps, guest_ram)?;
+    let want = guest_ram.map_or(heaps, |ram| heaps.min(ram));
+    if range.physical_length < want {
         log::warn!(
-            "pool: the guest's {} MiB of addresses at {:#x} hold less than the GPU's {} MiB of \
-             memory heaps: the pool's range stops there",
+            "pool: the guest's {} MiB of addresses at {:#x} hold less than the {} MiB the pool \
+             may take: the pool's range stops there",
             room.physical_length >> 20,
             room.physical_address,
-            heaps >> 20
+            want >> 20
         );
     }
     Some(range)
@@ -805,6 +833,15 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 .or_else(|| Region::with_tail(size, tail))
                 .ok_or(Error::HostResources)?;
             let region = Arc::new(region);
+            // The guest's RAM, as much of it as the host maps: the working set a GPU that shares
+            // the CPU's memory answers follows it (`device_info`'s `lane_working_set`), it bounds
+            // the pool's range, whose blocks are the host's RAM, and it bounds the host memory
+            // the GPU's device holds for the guest beside it (`ApiPlatform::limit_host_memory`).
+            let guest_ram = (config.memory_map.as_ref())
+                .map(|map| map.ranges().iter().map(|r| r.physical_length).sum::<u64>())
+                .filter(|&bytes| bytes > 0);
+            // Before the device is made, which takes the limit as it is made.
+            platform.limit_host_memory(guest_ram);
             // The device the decoder drives, and its caps blob, which the guest bundle reads
             // before it makes any queue. A host with no GPU device cannot run the lane.
             let gpu_device = platform.metal_device(None).ok_or(Error::HostResources)?;
@@ -813,16 +850,17 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let clock = Arc::clone(&platform);
             let pool = CompilePool::new(Box::new(move || clock.clock().now_mono()));
             let identity = gpu_device.identity_caps();
-            // The GPU's memory heaps, summed, which size the guest's Shared pool's range below.
+            // The GPU's memory heaps, summed, which size the guest's Shared pool's range below,
+            // at most the guest's RAM.
             let memory_heaps = gpu_device.memory_heaps_total();
             // The source of the guest's pool's blocks and of its contexts' Private blocks: the
             // platform's where it gives blocks (metal2vulkan-runtime's), else the process's own
             // memory for the pool and the host's picks of Private addresses.
             let block_source = platform.block_source(&gpu_device);
             // The guest's Shared pool, its blocks the source's. Its range is what the GPU's
-            // memory heaps hold, of the addresses the host can give.
+            // memory heaps hold, at most the guest's RAM, of the addresses the host can give.
             let shared_pool = match pool_host {
-                Some((room, host)) => match pool_range(room, memory_heaps) {
+                Some((room, host)) => match pool_range(room, memory_heaps, guest_ram) {
                     Some(range) => {
                         let clock = Arc::clone(&platform);
                         let now = Box::new(move || clock.clock().now_mono());
@@ -832,15 +870,20 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                             pool_host_memory,
                             block_source.clone(),
                         )?;
+                        let ram = match guest_ram {
+                            Some(ram) => format!("at most the guest's {} MiB of RAM", ram >> 20),
+                            None => "the host saying nothing of the guest's RAM".to_owned(),
+                        };
                         log::info!(
                             "pool: {} MiB of guest addresses at {:#x}, of {} MiB the host can \
-                             give, for the GPU's {} MiB of memory heaps; its blocks are {form}",
+                             give, for the GPU's {} MiB of memory heaps, {ram}; its blocks are \
+                             {form}",
                             range.physical_length >> 20,
                             range.physical_address,
                             room.physical_length >> 20,
                             memory_heaps >> 20
                         );
-                        Some(Pool::new(range, host, now, source)?)
+                        Some(Pool::new(range, guest_ram, host, now, source)?)
                     }
                     None => None,
                 },
@@ -866,11 +909,6 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let unified_memory = identity.flags.has_unified_memory.unwrap_or(false);
             let meshes = device_info::makes_mesh_pipelines(&identity);
             let makes_rate_maps = device_info::makes_rate_maps(&identity);
-            // The guest's RAM, as much of it as the host maps: the working set a GPU that shares
-            // the CPU's memory answers follows it (`device_info`'s `lane_working_set`).
-            let guest_ram = (config.memory_map.as_ref())
-                .map(|map| map.ranges().iter().map(|r| r.physical_length).sum::<u64>())
-                .filter(|&bytes| bytes > 0);
             let mut info = device_info(
                 &gpu_device.caps(),
                 identity,
@@ -1271,6 +1309,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 }
             }));
             let answers = PipelineAnswers::open(gpu_device.pipeline_answers_identity().as_deref());
+            // The contexts' Private blocks, whose blocks the decoder names to the platform as the
+            // ones a sender's pins lie in (`decode::GraphicsDecoder::pin_block`).
+            let private_blocks = {
+                let clock = Arc::clone(&platform);
+                PrivateBlocks::new(block_source, Box::new(move || clock.clock().now_mono()))
+            };
+            decoder.set_private_blocks(private_blocks.clone());
             let control = Arc::new(GraphicsControl {
                 decoders: decoder.decoders(),
                 device: gpu_device,
@@ -1297,10 +1342,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 inline_walk_max: AtomicUsize::new(INLINE_WALK_MAX),
                 inline_walk_alone_max: AtomicUsize::new(INLINE_WALK_ALONE_MAX),
                 shared_pool: pool_ledger,
-                private_blocks: {
-                    let clock = Arc::clone(&platform);
-                    PrivateBlocks::new(block_source, Box::new(move || clock.clock().now_mono()))
-                },
+                private_blocks,
                 create_waits: {
                     let clock = Arc::clone(&platform);
                     create_waits::CreateWaits::new(Box::new(move || clock.clock().now_mono()))
@@ -1608,6 +1650,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             .decoders
             .sender(None, Sinks::default())
             .refused_ids()
+    }
+
+    /// The ids that stand for a create the stage-3 decoder refused, each with what it was refused
+    /// for (`decode::refused::Cause`).
+    #[cfg(test)]
+    pub(crate) fn decoder_refused_causes(&self) -> Vec<(u64, decode::refused::Cause)> {
+        self.control
+            .decoders
+            .sender(None, Sinks::default())
+            .refused_causes()
     }
 
     /// How many command queues have a per-queue ring and service thread: the tests check a
@@ -2585,10 +2637,11 @@ pub(crate) type ShownRefs<P> = (
 );
 
 /// The display's own view of a texture over a surface it shows: the whole texture in its own
-/// pixel format, which the platform places at one of its own indices, never at one the guest
-/// places (on the Vulkan platform, `rt_platform::texture`'s `OwnIndices`). The window's draws
-/// that sample the texture (the present shaders' and the colour's) read it through this view
-/// (`sink`'s module doc, "The display's view"): the texture's own index is the guest's, which goes
+/// pixel format, or for an 8-bit sRGB format in its unorm twin's ([`raw_view_format`]), which the
+/// platform places at one of its own indices, never at one the guest places (on the Vulkan
+/// platform, `rt_platform::texture`'s `OwnIndices`). The window's draws that sample the texture
+/// (the present shaders' and the colour's) read it through this view (`sink`'s module doc, "The
+/// display's view"): the texture's own index is the guest's, which goes
 /// back to the guest's kext as the process that made the texture ends (a logout, a window
 /// server's restart), and the next texture made at that index takes its element at once, which a
 /// draw of the texture through its index would then read. Made at the first such draw of the
@@ -2611,7 +2664,7 @@ impl<P: Platform> ShownView<P> {
         if let Some(view) = self.0.get() {
             return Some(view);
         }
-        let view = no_catch(texture.new_texture_view(texture.pixel_format()))?;
+        let view = no_catch(texture.new_texture_view(raw_view_format(texture.pixel_format())))?;
         // A lost device's lines name it so (`fault_walk::name_role`).
         fault_walk::name_role::<P>(Role::DisplayView, HostObject::Texture(&view));
         // A draw on another thread that made one first keeps its own: this one goes.
@@ -2627,6 +2680,22 @@ impl<P: Platform> ShownView<P> {
     /// Whether the view was made (the host's summary, `summary::kept`).
     pub(crate) fn is_made(&self) -> bool {
         self.0.get().is_some()
+    }
+}
+
+/// The pixel format of the display's view of a texture of `format` ([`ShownView`]): an 8-bit sRGB
+/// format's unorm twin (`BGRA8Unorm_sRGB` 81 to `BGRA8Unorm` 80, `RGBA8Unorm_sRGB` 71 to
+/// `RGBA8Unorm` 70), so a pass that samples the surface reads its bytes as they are, undecoded,
+/// as the display shows a scanout's; `format` itself for any other. Metal views a texture in its
+/// sRGB sibling's format whatever its usage (`MTLTextureUsagePixelFormatView`: "Don't set this
+/// option if your texture view only converts between linear space and sRGB"), and so does the
+/// Vulkan platform, whose images list the sibling among their views' formats
+/// (metal2vulkan-runtime's `view_formats`).
+pub(crate) fn raw_view_format(format: u64) -> u64 {
+    match format {
+        81 => 80,
+        71 => 70,
+        other => other,
     }
 }
 
@@ -3031,8 +3100,8 @@ impl<P: Platform> DrawnPresents<P> {
     /// README, "Queues, command buffers and events"); and the draw, which presents the window's
     /// drawable (`rt_window`), is never held in a group, and is scheduled only once its
     /// submission has passed `vkQueueSubmit2` (the README, "Presenting"), so a command buffer
-    /// committed after it goes in a later submission. A second queue, where the device's queue
-    /// family has one, takes only the swapchain's presents. `reims-vgpu-vulkan`'s
+    /// committed after it goes in a later submission. The swapchain's presents go on the device's
+    /// one `VkQueue` too, under the lock every submission of rt's takes. `reims-vgpu-vulkan`'s
     /// `rt_platform::command` test `work_committed_after_a_scheduling_runs_after_it_on_vulkan`
     /// fails where the sink's queue and the guest's stop sharing that order. Where a write of
     /// the surface may go around the queue (the guest's CPU writing the pages or the copy the
@@ -3630,7 +3699,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     }
 
     /// `PRIVATE_GIVE` (`Host::private_give`): not found where context `give.context` holds no
-    /// such Private block, refused at once where a buffer or heap the decoder holds lies in it,
+    /// such Private block, refused at once where a buffer or heap of the context's lies in it,
     /// else answered, and the block freed, once every command buffer of the context the decoder
     /// has begun has finished ([`PrivateBlocks::give`]). A command buffer posted on a ring and
     /// not yet begun is not waited for.
@@ -3640,7 +3709,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         let decoder = self.decoder();
         let given =
             (self.private_blocks).give(give.context, give.gpu_address, give.length, |at, len| {
-                decoder.addresses_in_use(at, len)
+                decoder.addresses_in_use(give.context, at, len)
             });
         match given {
             PrivateGive::NotFound => answer.answer(RGFX_STATUS_NOT_FOUND),
@@ -3733,7 +3802,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         (self.decoder()).wait_copies_into(pages.block_offset, &runs);
         let me = Arc::clone(self);
         let block = pages.block_offset;
-        let job = move |settle: Settle| -> Option<Job> {
+        let job = move |mut settle: Settle| -> Option<Job> {
+            // Its debug line times ring 0's wait before the begin from it.
+            settle.asked = begun;
             let wants_address = answer.wants_address();
             let (status, at, answer) = {
                 let _carried = me.reset_gate.read_recursive();
@@ -4059,12 +4130,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         )
         .then(|| self.pool.now());
         // A queue's command buffer taken from its ring: the presents' late-show lines keep when
-        // the host first saw it (`present`).
+        // the host first saw it (`present`), and its take's stamp is written where it is on
+        // (`cb_times`).
         if r#type == RGFX_CMD_COMMAND_BUFFER
             && let Some(queue) = poster.queue_obj_id()
         {
-            self.presents
-                .buffer_seen(queue, message_identity(message).1);
+            let seqno = message_identity(message).1;
+            self.presents.buffer_seen(queue, seqno);
+            cb_times::taken(Some(queue), seqno);
         }
         // A pipeline create waits for its reply from its take, here (`create_waits`).
         if create_waits::is_create(r#type) {
@@ -4273,6 +4346,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             let handled = present::handled();
             let (presents, poster) = (Arc::clone(&presents), queue_poster.clone());
             let then: Then = Box::new(move || {
+                // Its completion written: the answer's stamp, where it is on (`cb_times`).
+                cb_times::answered(queue, seqno, gpu);
                 // A present waiting for the buffer is shown once its completion is posted; the
                 // buffer's GPU run goes with it to the presents' late-show lines, where they are
                 // on.
@@ -4309,6 +4384,18 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         let ahead = queue.map(|queue| {
             let ahead_poster = poster.clone();
             let post: CompletionSink = Arc::new(move |record: RgfxCbComplete, then: Then| {
+                // Its completion written: the answer's stamp, where it is on (`cb_times`).
+                let then: Then = match cb_times::on() {
+                    true => {
+                        let seqno = record.header.seqno;
+                        let gpu = (record.gpu_start_ns, record.gpu_end_ns);
+                        Box::new(move || {
+                            cb_times::answered(Some(queue), seqno, gpu);
+                            then();
+                        })
+                    }
+                    false => then,
+                };
                 ahead_poster.post_unwaiting(record.as_bytes(), Some(then));
             });
             let (presents, finished_poster) = (Arc::clone(&self.presents), poster.clone());
@@ -4471,7 +4558,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         if let Some(prepass) = &prepass {
             let of = CompileOf::new(CompileKind::Prepass, prepass.cb_obj_id());
             for _ in 0..prepass.handed() {
-                if self.pool.submit(of, prepass.job()).is_err() {
+                if self.pool.submit_noted(of, prepass.job()).is_err() {
                     break;
                 }
             }
@@ -4735,13 +4822,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             let prepared = decoder
                 .prepare_pipeline(message)
                 .map(|job| (self.pending.begin(job.obj_id), job));
-            // One the bundle posted unanswered stands refused: its draws are dropped, not its
-            // command buffers (`decode::refused`). Under the reset gate, as every store is.
+            // One the bundle posted unanswered stands refused: its draws are dropped, and the
+            // command buffers that name it run the rest and fail with Metal's invalid-resource
+            // error (`decode::refused`). Under the reset gate, as every store is.
             if prepared.is_err() {
                 let _carried = self.reset_gate.read();
                 if !poster.stale() {
                     let (ty, _, obj_id) = message_identity(message);
-                    decoder.refuse(obj_id, ty);
+                    decoder.refuse(obj_id, ty, decode::refused::Cause::Other);
                 }
             }
             prepared
@@ -4975,12 +5063,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         }
     }
 
-    /// A `PAGES_BUFFER_ADDRESS` from ring 0 (`IMPORT_ADDRESSES_LATER`), answered at once through
-    /// `poster` with the GPU address of the buffer over a pages block it names
-    /// ([`GraphicsDecoder::pages_buffer_address`]). It is carried out after the sender's messages
-    /// before it, the buffer's make on the surface worker among them
-    /// ([`Self::wait_for_pages_buffers`]), which waits for its block's view's address: the address
-    /// is the one the buffer lies at.
+    /// A `PAGES_BUFFER_ADDRESS` from ring 0, answered at once through `poster` with the GPU
+    /// address of the buffer over a pages block (`IMPORT_ADDRESSES_LATER`) or a region block it
+    /// names ([`GraphicsDecoder::pages_buffer_address`]). It is carried out after the sender's
+    /// messages before it: a region buffer's create in ring order, and a pages buffer's make on
+    /// the surface worker ([`Self::wait_for_pages_buffers`]), which waits for its block's view's
+    /// address: the address is the one the buffer lies at.
     fn pages_buffer_address(&self, poster: &CompletionPoster, message: &[u8]) {
         let answer = entry::run(|_| {
             (self.decoders)
@@ -5593,7 +5681,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     /// it ([`PresentQueue`]), with the colour stages staged for it since its last present
     /// ([`ColorStaging::take`]), answering once its window shows it; answered invalid at once,
     /// with nothing changed and the colour still staged, where the decoder holds no texture over
-    /// it, or the device has no such display (which the device never hands on).
+    /// it, counted ([`PRESENT_SURFACE_NO_TEXTURE`]), or the device has no such display (which the
+    /// device never hands on).
     fn present_surface(
         &self,
         display: usize,
@@ -5661,7 +5750,10 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     fill,
                 );
             }
-            None => answer.answer(RGFX_STATUS_INVALID_ARGUMENT),
+            None => {
+                present_without_texture(display, iosurface_id);
+                answer.answer(RGFX_STATUS_INVALID_ARGUMENT);
+            }
         }
     }
 
@@ -5711,11 +5803,33 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             return;
         };
         poster.post(cb_failed(cb.cb_obj_id, header.seqno).as_bytes());
+        cb_times::answered(poster.queue_obj_id(), header.seqno, (0, 0));
         // Ahead of the buffers before it, which may still run: it finishes alone.
         if let Some(queue) = poster.queue_obj_id() {
             self.presents.failed_at_once(queue, header.seqno, poster);
         }
     }
+}
+
+/// The guest's presents of an IOSurface over which the decoder held no live texture, each
+/// answered `RGFX_STATUS_INVALID_ARGUMENT` with nothing shown
+/// ([`GraphicsControl::present_surface`], [`present_without_texture`]). Such a present is a
+/// refusal the guest can meet, whose answer only the guest's kext reads, and which the kext writes
+/// to the guest's own log only within the first 48 lines its display pipe's client logs: this code
+/// is the host's record of it. It is counted apart from `rt-presents`, which counts every present
+/// that asks the decoder for a texture where the surfaces' device caches are staged, found or not.
+const PRESENT_SURFACE_NO_TEXTURE: &str = "present-surface-no-texture";
+
+/// Counts a present of IOSurface `iosurface_id` on display `display` that found no live texture
+/// over it ([`PRESENT_SURFACE_NO_TEXTURE`]), and logs it once a boot (docs/conventions.md).
+fn present_without_texture(display: usize, iosurface_id: u32) {
+    reims_vgpu_vulkan::answer::count_kind(PRESENT_SURFACE_NO_TEXTURE);
+    log::warn!(
+        target: "reims_vgpu::graphics",
+        "a present of IOSurface {iosurface_id} on display {display} found no live texture over \
+         it, so it was answered INVALID_ARGUMENT with nothing shown \
+         ({PRESENT_SURFACE_NO_TEXTURE}; the rest are counted)"
+    );
 }
 
 /// The host's callbacks and its stage-3 decoder as the device's [`Host`].
@@ -5775,6 +5889,13 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
 
     fn routes_doorbell_pages(&self) -> bool {
         self.callbacks.route_doorbell_page.is_some()
+    }
+
+    fn scanout_written(&self, display: u32, span: Option<(u64, u64)>) -> bool {
+        self.callbacks
+            .scanout_written
+            .as_ref()
+            .is_none_or(|f| f(display, span))
     }
 
     fn unroute_doorbell(&self, route: u64, at: DoorbellAt, ring_id: u32) {
@@ -6755,6 +6876,11 @@ impl Screen for HeadlessScreen {
         *self.shown.scanout.lock() = scanout;
     }
 
+    /// No window draws it: the host's reads read the scanout as they come, with no watch.
+    fn shows_scanout(&self) -> bool {
+        false
+    }
+
     fn present(&self) {}
 
     fn cursor_image(&self, _image: Option<CursorImage>) {}
@@ -6789,11 +6915,19 @@ impl Screen for SharedScreen {
         self.screen.fixed_rate()
     }
 
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        self.screen.shape_step()
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         let (offset, span) = scanout.map(|s| (s.offset, s.span())).unzip();
         let (span, at) = (span.unwrap_or(0), trail::Held::at(None, offset));
         trail::record(trail::Kind::Scanout { span }, at);
         self.screen.scanout(scanout);
+    }
+
+    fn shows_scanout(&self) -> bool {
+        self.screen.shows_scanout()
     }
 
     fn present(&self) {
@@ -6887,8 +7021,16 @@ impl Screen for ScreenSlot {
         self.state.lock().screen.fixed_rate()
     }
 
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        self.state.lock().screen.shape_step()
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         self.state.lock().screen.scanout(scanout);
+    }
+
+    fn shows_scanout(&self) -> bool {
+        self.state.lock().screen.shows_scanout()
     }
 
     fn present(&self) {
@@ -6955,7 +7097,16 @@ impl WindowScreen {
         shown: &Arc<Shown>,
     ) -> (WindowLink, WindowScreen) {
         config.keeps_its_size = true;
-        let first = config.mode.unwrap_or((1920, 1080));
+        // A window that keeps a shape opens at whole steps of it: inside the size it is given,
+        // else at the shape's own (`geometry::Shape::opening`).
+        let first = match config.shape {
+            Some(shape) => {
+                let (w, h) = shape.opening(config.mode);
+                let side = |v: u64| u16::try_from(v).unwrap_or(u16::MAX);
+                (side(w), side(h))
+            }
+            None => config.mode.unwrap_or((1920, 1080)),
+        };
         let window = Window::new(config, port, reims_vgpu_window::handle::title(port));
         window.offered_mode(first.0, first.1);
         let shown = Arc::clone(shown);
@@ -7069,7 +7220,9 @@ fn hz_to_mhz(hz: f64) -> u32 {
 
 impl Screen for WindowScreen {
     /// The window's size in pixels as last drawn into, else the mode it opened for, its width
-    /// rounded down to a multiple of 16 and its height to even ([`geometry::offered_mode`]), at
+    /// rounded down to a multiple of 16 and its height to even ([`geometry::offered_mode`]), or
+    /// for a window that keeps a shape the largest whole steps of it inside that size
+    /// ([`geometry::offered_mode_shaped`]: the whole window where the window is whole steps), at
     /// its host screen's rate (for a borderless window, the screen it fills now), with the
     /// backing scale it was last drawn at (none before its first draw): the display's first
     /// mode, which its smaller modes follow.
@@ -7080,14 +7233,17 @@ impl Screen for WindowScreen {
             .window
             .offered()
             .map(|(w, h)| (u64::from(w), u64::from(h)));
-        let raw = if fixed {
+        let pixels = if fixed {
             offered
                 .or_else(|| drawn.map(|d| d.pixels))
                 .unwrap_or((1920, 1080))
         } else {
             drawn.map_or_else(|| offered.unwrap_or((1920, 1080)), |d| d.pixels)
         };
-        let (width, height) = geometry::offered_mode(raw);
+        let (width, height) = match self.window.shape() {
+            Some(shape) => geometry::offered_mode_shaped(pixels, shape),
+            None => geometry::offered_mode(pixels),
+        };
         let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
         let clamped_w = clamp(width);
         let clamped_h = clamp(height);
@@ -7123,6 +7279,13 @@ impl Screen for WindowScreen {
         reims_vgpu_window::env::settings().refresh_mhz
     }
 
+    /// The step of the shape the window keeps, where it keeps one (`WindowConfig::shape`): the
+    /// display then offers whole numbers of steps alone, so every mode is of the shape.
+    fn shape_step(&self) -> Option<(u32, u32)> {
+        let (w, h) = self.window.shape()?.step();
+        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+    }
+
     /// The window takes the scanout's size as the guest's mode, and draws it.
     fn scanout(&self, scanout: Option<Scanout>) {
         *self.shown.scanout.lock() = scanout;
@@ -7133,11 +7296,17 @@ impl Screen for WindowScreen {
         self.window.new_frame();
     }
 
+    /// It shows the scanout while it shows no presented surface (`Presented`) and the display's
+    /// panel is on.
+    fn shows_scanout(&self) -> bool {
+        !self.shown.asleep() && !(self.shows_surface)()
+    }
+
     /// The window draws the scanout again where it shows it; while it shows a presented surface,
     /// or black while the display's panel is off, a refresh draws nothing, and the guest's
     /// presents draw (`Presented`).
     fn present(&self) {
-        if !self.shown.asleep() && !(self.shows_surface)() {
+        if self.shows_scanout() {
             self.window.new_frame();
         }
     }

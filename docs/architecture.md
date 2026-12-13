@@ -525,8 +525,10 @@ so a block that takes a recursive lock its caller holds would re-enter it.
   with the first window or the first look at the host's screens, where SDL's video is initialized
   and every SDL call but a render thread's Vulkan surface is made: the window's opening, changes and
   end, its input and the host's window callbacks, one at a time. The process's main thread is never
-  used or waited for. The render thread presents on a queue made for presenting, which the runtime
-  keeps apart from the guest's queues where the device has one to spare.
+  used or waited for. The render thread presents on the one queue the runtime submits all its work
+  on, under the lock every submission of the runtime takes, on every device. Nothing presents on
+  another queue: a present on a second queue of the family the runtime submits on lost the device
+  on GTX 10-series cards ([lessons.md](lessons.md)).
 - On Linux with glibc, the heap's trim thread (`reims-vgpu.heap-trim`, 256 KiB, started by the
   platform). It starts at the first pipeline make of 250 ms or more, and never ends. After such a
   make it hands back to Linux the heap that the make's translation left free, one trim at a time
@@ -597,9 +599,9 @@ code:
   honour faults it the same way, except one to an object whose create the host refused, whose uses
   are dropped (`decode/refused.rs`).
 - **The window's draw** imports the region's pages under the scanout as a no-copy buffer on the
-  platform and blits the scanout out of it into each drawable, on the GPU, with no copy on the CPU
-  (`sink.rs`); the buffer's deallocator holds the region, so it stays mapped until the GPU has let
-  the buffer go, after the device and the window.
+  platform and draws the scanout from it into each drawable by a render pass, on the GPU, with no
+  copy on the CPU and none into the drawable (`sink.rs`); the buffer's deallocator holds the
+  region, so it stays mapped until the GPU has let the buffer go, after the device and the window.
 
 ---
 
@@ -633,7 +635,8 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
   its sink. `graphics/rt_window.rs`'s sink (`RtScanoutSink`) makes a presenter over a swapchain
   of the window's surface (on macOS one of its `CAMetalLayer`) on rt's device
   (`rt_platform/swapchain.rs`), which draws into the swapchain's next image, commits, and presents
-  the image on rt's presenting queue once the command buffer is scheduled.
+  the image on rt's presenting queue, the one queue rt submits all its work on, once the command
+  buffer is scheduled.
   The guest's cursor is the host's cursor over the image, shown while the guest shows its cursor.
 - There is no host-object layer: no Metal device, dispatch queue or Objective-C type crosses the
   API as a config, handle or callback a host passes.
@@ -956,9 +959,9 @@ write-back.
 
 The guest's Shared pool (`pool.rs`, api.md "The guest's Shared pool") is a range of guest physical
 addresses with no RAM under it. The host names the addresses it can give in the config, and the
-device takes as many as its GPU device's memory heaps hold, every heap summed (`pool_range` in
-`graphics.rs`, `PoolConfig::sized`, the sum from `GpuDevice::memory_heaps_total`), which the host
-then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
+device takes as many as its GPU device's memory heaps hold, every heap summed, at most the guest's
+RAM that the config's memory map holds (`pool_range` in `graphics.rs`, `PoolConfig::sized`, the
+sum from `GpuDevice::memory_heaps_total`), which the host then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
 block source for the pool's own asks, and a take that fits no piece takes a block of its own length
 on its context's take worker, so only that take waits for the source's allocation. The pool's thread
 places each block, the takes' first, at the range's lowest free 2 MiB-aligned address, carves a
