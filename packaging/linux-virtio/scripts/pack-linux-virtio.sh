@@ -23,6 +23,7 @@ REPO_DIR="$DEFAULT_REPO"
 VIRGL_REPO=""
 STAGED_QEMU_DIR=""
 VIRGL_LIB_DIR="/usr/local/lib"
+VIRGL_LIBEXEC_DIR="/usr/local/libexec"
 OUT_DIR=""
 TEMP_ROOT=""
 RELEASE_ID=""
@@ -44,6 +45,7 @@ Required:
 Optional:
   --repo-dir DIR           reims-vgpu checkout directory (default: repo root)
   --virgl-lib-dir DIR      Directory containing built libvirglrenderer.so* (default: /usr/local/lib)
+  --virgl-libexec-dir DIR  Directory containing built virgl_render_server (default: /usr/local/libexec)
   --temp-root DIR          Scratch directory for staging (default: <out-dir>/.virtio-stage-tmp)
   --release-id ID          Release identifier (default: 7-char HEAD commit SHA)
   --full-commit SHA        40-char repo commit SHA (default: git rev-parse HEAD)
@@ -69,6 +71,7 @@ while (($# > 0)); do
     --virgl-repo) VIRGL_REPO="$2"; shift 2 ;;
     --staged-qemu-dir) STAGED_QEMU_DIR="$2"; shift 2 ;;
     --virgl-lib-dir) VIRGL_LIB_DIR="$2"; shift 2 ;;
+    --virgl-libexec-dir) VIRGL_LIBEXEC_DIR="$2"; shift 2 ;;
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --temp-root) TEMP_ROOT="$2"; shift 2 ;;
     --release-id) RELEASE_ID="$2"; shift 2 ;;
@@ -165,6 +168,20 @@ if [[ -z "$VIRGL_SONAME" ]]; then
   VIRGL_SONAME="libvirglrenderer.so.1"
 fi
 
+VIRGL_SERVER_SRC=""
+for cand in \
+  "$VIRGL_LIBEXEC_DIR/virgl_render_server" \
+  "$(dirname "$VIRGL_LIB_DIR")/libexec/virgl_render_server" \
+  "/usr/local/libexec/virgl_render_server"
+do
+  if [[ -x "$cand" ]]; then
+    VIRGL_SERVER_SRC="$(readlink -f "$cand")"
+    break
+  fi
+done
+[[ -n "$VIRGL_SERVER_SRC" && -x "$VIRGL_SERVER_SRC" ]] || \
+  die "virgl_render_server not found under $VIRGL_LIBEXEC_DIR (was virglrenderer built with -Dvenus=true?)"
+
 BUNDLE_NAME="qemu-virtio-linux-x64-$ID"
 SRC_NAME="qemu-virtio-linux-src-$ID"
 SYMBOLS_NAME="qemu-virtio-linux-symbols-$ID"
@@ -175,7 +192,7 @@ BUNDLE_DIR="$STAGE_ROOT/$BUNDLE_NAME"
 SYMBOLS_DIR="$STAGE_ROOT/$SYMBOLS_NAME"
 SRC_DIR="$STAGE_ROOT/$SRC_NAME"
 
-mkdir -p "$BUNDLE_DIR/qemu/bin" "$BUNDLE_DIR/qemu/lib" "$BUNDLE_DIR/qemu/share" \
+mkdir -p "$BUNDLE_DIR/qemu/bin" "$BUNDLE_DIR/qemu/lib" "$BUNDLE_DIR/qemu/libexec" "$BUNDLE_DIR/qemu/share" \
   "$BUNDLE_DIR/licenses/qemu" "$BUNDLE_DIR/licenses/virglrenderer" \
   "$SYMBOLS_DIR" "$SRC_DIR"
 
@@ -239,9 +256,10 @@ stage_and_split_elf() {
   rm -f "$work_copy"
 }
 
-stage_and_split_elf "$QEMU_SYS_BIN" "qemu/bin/qemu-system-x86_64"    '$ORIGIN/../lib'
-stage_and_split_elf "$QEMU_IMG_BIN" "qemu/bin/qemu-img"              '$ORIGIN/../lib'
-stage_and_split_elf "$VIRGL_SO_SRC" "qemu/lib/$VIRGL_SONAME"         '$ORIGIN'
+stage_and_split_elf "$QEMU_SYS_BIN"     "qemu/bin/qemu-system-x86_64"      '$ORIGIN/../lib'
+stage_and_split_elf "$QEMU_IMG_BIN"     "qemu/bin/qemu-img"                '$ORIGIN/../lib'
+stage_and_split_elf "$VIRGL_SERVER_SRC" "qemu/libexec/virgl_render_server" '$ORIGIN/../lib'
+stage_and_split_elf "$VIRGL_SO_SRC"     "qemu/lib/$VIRGL_SONAME"           '$ORIGIN'
 
 # ── 3. Bundle non-core / non-driver shared libraries into qemu/lib/ ──────────
 # Note: libvirglrenderer.so*, libepoxy.so*, libSDL2*.so*, libslirp.so*,
@@ -297,9 +315,10 @@ record_ldd_paths() {
 BFS_QUEUE=(
   "$BUNDLE_DIR/qemu/bin/qemu-system-x86_64"
   "$BUNDLE_DIR/qemu/bin/qemu-img"
+  "$BUNDLE_DIR/qemu/libexec/virgl_render_server"
   "$BUNDLE_DIR/qemu/lib/$VIRGL_SONAME"
 )
-for seed in "$QEMU_SYS_BIN" "$QEMU_IMG_BIN" "$VIRGL_SO_SRC"; do
+for seed in "$QEMU_SYS_BIN" "$QEMU_IMG_BIN" "$VIRGL_SERVER_SRC" "$VIRGL_SO_SRC"; do
   record_ldd_paths "$seed"
 done
 

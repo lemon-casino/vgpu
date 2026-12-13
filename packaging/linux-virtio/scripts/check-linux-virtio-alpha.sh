@@ -100,6 +100,7 @@ for req in \
   "licenses" \
   "qemu/bin/qemu-system-x86_64" \
   "qemu/bin/qemu-img" \
+  "qemu/libexec/virgl_render_server" \
   "qemu/share/edk2-x86_64-code.fd" \
   "qemu/share/bios-256k.bin"
 do
@@ -192,7 +193,8 @@ pass "manifest.json schema_version 2, provenance, capabilities, and all file SHA
 sym_members="$(zstd -dc "$SYMBOLS_ARCHIVE" | tar -tf -)"
 for rel_dbg in \
   "$SYMBOLS_NAME/qemu/bin/qemu-system-x86_64.debug" \
-  "$SYMBOLS_NAME/qemu/bin/qemu-img.debug"
+  "$SYMBOLS_NAME/qemu/bin/qemu-img.debug" \
+  "$SYMBOLS_NAME/qemu/libexec/virgl_render_server.debug"
 do
   grep -Fxq "$rel_dbg" <<<"$sym_members" || die "symbols archive missing $rel_dbg"
 done
@@ -214,12 +216,16 @@ grep -Eq "^${SRC_NAME}/ubuntu-sources/" <<<"$src_members" || die "source archive
 pass "source archive is valid and contains vendor-qemu + virglrenderer + ubuntu-sources/"
 
 # ── 5. Verify libvirglrenderer & bundled .so resolution via ldd ──────────────
-for elf in "$ROOT/qemu/bin/qemu-system-x86_64" "$ROOT/qemu/bin/qemu-img"; do
+for elf in "$ROOT/qemu/bin/qemu-system-x86_64" "$ROOT/qemu/bin/qemu-img" "$ROOT/qemu/libexec/virgl_render_server"; do
   ldd_out="$(env -u LD_LIBRARY_PATH ldd "$elf")"
   if grep -Fq "not found" <<<"$ldd_out"; then
     die "missing shared library dependency in $(basename "$elf"):\n$ldd_out"
   fi
 done
+
+server_ldd="$(env -u LD_LIBRARY_PATH ldd "$ROOT/qemu/libexec/virgl_render_server")"
+grep -Eq "libvirglrenderer\.so[^[:space:]]*[[:space:]]+=>[[:space:]]+${ROOT}/qemu/lib/libvirglrenderer\.so" <<<"$server_ldd" || \
+  die "virgl_render_server did not resolve libvirglrenderer.so to $ROOT/qemu/lib/ via RPATH:\n$server_ldd"
 
 qemu_ldd="$(env -u LD_LIBRARY_PATH ldd "$ROOT/qemu/bin/qemu-system-x86_64")"
 grep -Eq "libvirglrenderer\.so[^[:space:]]*[[:space:]]+=>[[:space:]]+${ROOT}/qemu/lib/libvirglrenderer\.so" <<<"$qemu_ldd" || \
