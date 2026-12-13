@@ -796,6 +796,7 @@ pack_tar_zst() {
   local parent="$1" folder="$2" out_archive="$3" level="$4"
   rm -f "$out_archive"
   tar --sort=name -cf - -C "$parent" "$folder" | zstd -T0 "-$level" -q -f -o "$out_archive"
+  chmod 0644 "$out_archive"
 }
 
 RUNTIME_ARCHIVE="$OUT_DIR/$BUNDLE_NAME.tar.zst"

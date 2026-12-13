@@ -235,8 +235,10 @@ shopt -s nullglob
 for bundled_so in "$ROOT/qemu/lib"/*.so*; do
   so_base="$(basename "$bundled_so")"
   if grep -Eq "^[[:space:]]*${so_base}[[:space:]]+=>" <<<"$qemu_ldd"; then
-    grep -Fq "$ROOT/qemu/lib/$so_base" <<<"$qemu_ldd" || \
+    if ! grep -Fq "$ROOT/qemu/lib/$so_base" <<<"$qemu_ldd" && \
+       ! grep -Fq "$ROOT/qemu/bin/../lib/$so_base" <<<"$qemu_ldd"; then
       die "qemu-system-x86_64 resolved $so_base outside bundle qemu/lib:\n$qemu_ldd"
+    fi
   fi
 done
 shopt -u nullglob
