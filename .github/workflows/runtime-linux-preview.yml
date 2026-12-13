@@ -1,0 +1,392 @@
+name: Publish Linux Runtime Preview
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "packaging/linux-runtime/**"
+      - ".github/workflows/runtime-linux-preview.yml"
+  schedule:
+    - cron: "43 3 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_commit:
+        description: "Reims vGPU fork commit (empty = runtime branch HEAD)"
+        required: false
+        default: ""
+      release_id:
+        description: "Optional release ID override (empty = 7-char runtime commit SHA)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish the verified preview as a GitHub prerelease"
+        type: boolean
+        default: true
+      supersede:
+        description: "Replace older builds for an automatic maintenance-branch push"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_URL: ${{ github.server_url }}/${{ github.repository }}.git
+  UPSTREAM_BRANCH: master
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.r.outputs.commit }}
+      skip: ${{ steps.r.outputs.skip }}
+    steps:
+      - id: r
+        env:
+          WANT: ${{ inputs.upstream_commit }}
+          CURRENT_ONLY: ${{ inputs.supersede }}
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none --no-checkout --single-branch --branch "$UPSTREAM_BRANCH" "$UPSTREAM_URL" up
+          commit="$(git -C up rev-parse --verify "${WANT:-HEAD}^{commit}")"
+          git -C up cat-file -e "$commit:reims-go-runtime.json"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ "$CURRENT_ONLY" == true && "$commit" != "$(git -C up rev-parse HEAD)" ]]; then
+            echo "Skipping superseded runtime commit $commit"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.skip != 'true'
+    concurrency:
+      group: build-linux-runtime
+      cancel-in-progress: ${{ github.event_name == 'push' || inputs.supersede == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Plan Linux Alpha release
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNTIME_COMMIT: ${{ needs.resolve.outputs.commit }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          short="${RUNTIME_COMMIT:0:7}"
+          if [[ -n "${INPUT_RELEASE_ID// }" ]]; then
+            rel_id="${INPUT_RELEASE_ID// }"
+            if [[ ! "$rel_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{1,63}$ ]]; then
+              echo "Invalid release_id: $rel_id" >&2
+              exit 1
+            fi
+          else
+            rel_id="$short"
+            if gh release view "linux-runtime-$rel_id" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              if [[ "$EVENT_NAME" == "schedule" ]]; then
+                echo "Linux runtime linux-runtime-$rel_id is already published; skipping scheduled build."
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              rev=1
+              while gh release view "linux-runtime-${short}-p${rev}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+                rev=$((rev + 1))
+              done
+              rel_id="${short}-p${rev}"
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "RELEASE_ID=$rel_id" >> "$GITHUB_ENV"
+          echo "SHORT_COMMIT=$short" >> "$GITHUB_ENV"
+          echo "OUT_DIR=$RUNNER_TEMP/linux-releases" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/linux-releases"
+          echo "Planned Linux runtime release: linux-runtime-$rel_id (commit=$RUNTIME_COMMIT)"
+
+      - name: Build, package, and verify inside ubuntu:22.04 container
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          RUNTIME_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          host_uid="$(id -u)"
+          host_gid="$(id -g)"
+
+          cat > "$RUNNER_TEMP/docker-build-linux-runtime.sh" <<'DOCKER_EOF'
+          set -euo pipefail
+          trap 'chown -R "$HOST_UID:$HOST_GID" /work/out 2>/dev/null || true' EXIT
+
+          export DEBIAN_FRONTEND=noninteractive
+          sed -i 's/^# *deb-src /deb-src /' /etc/apt/sources.list
+          if ! grep -q '^deb-src ' /etc/apt/sources.list; then
+            awk '/^deb / { sub(/^deb /, "deb-src "); print }' /etc/apt/sources.list >> /etc/apt/sources.list
+          fi
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            software-properties-common ca-certificates curl gnupg
+          add-apt-repository -y ppa:deadsnakes/ppa
+          apt-get update
+
+          # Build dependencies from scripts/install-ctl.sh apt_pkgs + Linux AIO/io_uring/usbredir +
+          # patchelf, zstd, dpkg-dev, and Python 3.12 (required by vendor/qemu/configure >= 3.12).
+          apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates pkg-config \
+            python3 python3-venv python3.12 python3.12-venv python3.12-dev \
+            ninja-build flex bison bzip2 xz-utils cmake binutils clang \
+            patchelf zstd dpkg-dev \
+            libglib2.0-dev libpixman-1-dev libslirp-dev zlib1g-dev libzstd-dev libpng-dev \
+            libfdt-dev libaio-dev liburing-dev \
+            libpipewire-0.3-dev libpulse-dev libasound2-dev \
+            libusb-1.0-0-dev libusbredirparser-dev \
+            libspice-protocol-dev libspice-server-dev \
+            libgnutls28-dev libgcrypt20-dev \
+            libvulkan-dev libvulkan1 vulkan-tools \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libwayland-dev libwayland-bin wayland-protocols libdecor-0-dev \
+            libegl-dev libgl-dev libdrm-dev libgbm-dev libepoxy-dev \
+            libdbus-1-dev libudev-dev libgtk-3-dev
+
+          curl -sSfL https://bootstrap.pypa.io/get-pip.py | python3.12 - 'setuptools>=68' 'wheel>=0.42'
+
+          mkdir -p /work/src /work/cargo /work/rustup
+          git clone -q --filter=blob:none "$UPSTREAM_URL" /work/src/reims-vgpu
+          git -C /work/src/reims-vgpu checkout -q "$RUNTIME_COMMIT"
+          if [[ -f /work/src/reims-vgpu/.gitmodules ]] && \
+             git -C /work/src/reims-vgpu ls-tree HEAD vendor/qemu 2>/dev/null | grep -q '^160000 '; then
+            git -C /work/src/reims-vgpu submodule update --init --depth 1 vendor/qemu || \
+              git -C /work/src/reims-vgpu submodule update --init vendor/qemu
+          fi
+
+          # Resolve pinned reims-util & metal2vulkan commits from the checked-out runtime tree.
+          readarray -t PINS < <(python3 - /work/src/reims-vgpu <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(sys.argv[1])
+          gh = r"https://github\.com/[\w.-]+/[\w.-]+"
+          util_rs = (root / "crates/reims-ctl/src/reims_util.rs").read_text(encoding="utf-8")
+          u_url = re.search(rf'pub const REPO: &str = "({gh})";', util_rs).group(1)
+          u_rev = re.search(r'pub const REV: &str = "([0-9a-f]{40})";', util_rs).group(1)
+          cargo_toml = (root / "Cargo.toml").read_text(encoding="utf-8")
+          m_body = re.search(r"(?m)^metal2vulkan\s*=\s*\{([^}]+)\}", cargo_toml).group(1)
+          m_url = re.search(rf'git\s*=\s*"({gh})(?:\.git)?"', m_body).group(1)
+          m_rev = re.search(r'rev\s*=\s*"([0-9a-f]{40})"', m_body).group(1)
+          print(u_url)
+          print(u_rev)
+          print(m_url)
+          print(m_rev)
+          PY
+          )
+          UTIL_URL="${PINS[0]}"
+          UTIL_REV="${PINS[1]}"
+          M2V_URL="${PINS[2]}"
+          M2V_REV="${PINS[3]}"
+
+          fetch_pin() {
+            local url="$1" rev="$2" dest="$3"
+            git init -q "$dest"
+            git -C "$dest" remote add origin "$url"
+            git -C "$dest" fetch -q --depth 1 origin "$rev"
+            git -C "$dest" checkout -q --detach "$rev"
+          }
+          fetch_pin "$UTIL_URL" "$UTIL_REV" /work/src/reims-util
+          fetch_pin "$M2V_URL" "$M2V_REV" /work/src/metal2vulkan
+
+          # Install pinned Rust toolchain from rust-toolchain.toml.
+          export CARGO_HOME=/work/cargo
+          export RUSTUP_HOME=/work/rustup
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          export PATH="$CARGO_HOME/bin:$PATH"
+          toolchain="$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' /work/src/reims-vgpu/rust-toolchain.toml)"
+          [[ -n "$toolchain" ]]
+          rustup toolchain install --profile minimal "$toolchain"
+          export RUSTUP_TOOLCHAIN="$toolchain"
+
+          # 1. Build libreims_vgpu + reims-vgpu-compile (cargo xtask dist).
+          export CARGO_TARGET_DIR=/work/target
+          (cd /work/src/reims-vgpu && cargo xtask dist --platform vulkan)
+          git -C /work/src/reims-vgpu checkout -q -- Cargo.lock || true
+
+          # 2. Configure & build vendor/qemu against libreims_vgpu.
+          crypto_flags=()
+          if pkg-config --atleast-version=3.7.5 gnutls; then
+            crypto_flags=(--enable-gnutls)
+          else
+            # Ubuntu 22.04 ships GnuTLS 3.7.3 (< QEMU 11's 3.7.5 floor) and libgcrypt 1.9.4 (>= 1.9.4 floor).
+            crypto_flags=(--disable-gnutls --enable-gcrypt)
+          fi
+
+          mkdir -p /work/qemu-build /work/qemu-stage
+          (
+            cd /work/qemu-build
+            PKG_CONFIG_PATH="/work/target/dist-vulkan/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+              /work/src/reims-vgpu/vendor/qemu/configure \
+              --python=python3.12 \
+              --prefix=/reims-ctl-qemu \
+              -Dqemu_suffix= \
+              --target-list=x86_64-softmmu \
+              --enable-reims-vgpu \
+              --enable-kvm \
+              --disable-sdl \
+              --enable-gtk \
+              --enable-pa \
+              --enable-alsa \
+              --enable-slirp \
+              --enable-libusb \
+              --enable-usb-redir \
+              --enable-spice-protocol \
+              --enable-spice \
+              "${crypto_flags[@]}" \
+              --enable-linux-aio \
+              --disable-vnc-jpeg \
+              --enable-tools \
+              --disable-docs \
+              --disable-tests \
+              --disable-werror
+          )
+          ninja -C /work/qemu-build
+          DESTDIR=/work/qemu-stage ninja -C /work/qemu-build install >/dev/null
+          cp /work/target/dist-vulkan/bin/reims-vgpu-compile /work/qemu-stage/reims-ctl-qemu/bin/
+
+          # 3. Build reims-ctl & reims-util.
+          (
+            cd /work/src/reims-vgpu
+            CARGO_TARGET_DIR=/work/ctl-target cargo install --locked --force --root "$CARGO_HOME" --path crates/reims-ctl
+            CARGO_TARGET_DIR=/work/util-target cargo install --locked --force --root "$CARGO_HOME" --path /work/src/reims-util
+          )
+
+          # 4. Package portable Linux runtime, symbols, and compliant source archive.
+          bash /work/packaging/packaging/linux-runtime/scripts/pack-linux-runtime.sh \
+            --reims-repo /work/src/reims-vgpu \
+            --qemu-dir /work/qemu-stage/reims-ctl-qemu \
+            --cargo-home "$CARGO_HOME" \
+            --util-repo /work/src/reims-util \
+            --m2v-repo /work/src/metal2vulkan \
+            --out-dir /work/out \
+            --temp-root /work/pack-tmp \
+            --release-id "$RELEASE_ID" \
+            --channel alpha \
+            --upstream-repo "$GITHUB_REPOSITORY" \
+            --packaging-commit "$PACKAGING_SHA"
+
+          # 5. Run Alpha entry gate inside the container.
+          bash /work/packaging/packaging/linux-runtime/scripts/check-linux-alpha.sh \
+            --out-dir /work/out \
+            --release-id "$RELEASE_ID" \
+            --expect-channel alpha \
+            --temp-root /work/gate-tmp
+          DOCKER_EOF
+
+          docker run --rm \
+            -e UPSTREAM_URL="$UPSTREAM_URL" \
+            -e RUNTIME_COMMIT="$RUNTIME_COMMIT" \
+            -e RELEASE_ID="$RELEASE_ID" \
+            -e GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            -e PACKAGING_SHA="$GITHUB_SHA" \
+            -e HOST_UID="$host_uid" \
+            -e HOST_GID="$host_gid" \
+            -v "$GITHUB_WORKSPACE:/work/packaging:ro" \
+            -v "$RUNNER_TEMP/docker-build-linux-runtime.sh:/work/run.sh:ro" \
+            -v "$OUT_DIR:/work/out" \
+            ubuntu:22.04 \
+            bash /work/run.sh
+
+      - name: Cross-distro Alpha entry gate in clean ubuntu:24.04 container
+        if: steps.plan.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e RELEASE_ID="$RELEASE_ID" \
+            -v "$GITHUB_WORKSPACE:/work/packaging:ro" \
+            -v "$OUT_DIR:/work/out:ro" \
+            ubuntu:24.04 \
+            bash -ceu '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                ca-certificates zstd python3 \
+                libglib2.0-0t64 libgtk-3-0t64 \
+                libdbus-1-3 libudev1 \
+                libegl1 libgl1 libgbm1 libdrm2 libvulkan1 \
+                libpulse0 libasound2t64 \
+                libx11-6 libxext6 libxrandr2 libxcursor1 libxi6 libxfixes3 libxss1 libxkbcommon0 \
+                libwayland-client0 libwayland-cursor0 libwayland-egl1
+              bash /work/packaging/packaging/linux-runtime/scripts/check-linux-alpha.sh \
+                --out-dir /work/out \
+                --release-id "$RELEASE_ID" \
+                --expect-channel alpha \
+                --temp-root /work/clean-gate-tmp
+            '
+
+      - name: Upload alpha artifacts
+        if: steps.plan.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reims-runtime-linux-x64-${{ env.RELEASE_ID }}-alpha
+          path: |
+            ${{ env.OUT_DIR }}/reims-runtime-linux-*.tar.zst
+            ${{ env.OUT_DIR }}/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish alpha prerelease (never stable)
+        if: steps.plan.outputs.skip != 'true' && (github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT_ONLY: ${{ github.event_name == 'push' || inputs.supersede }}
+          RUNTIME_COMMIT: ${{ needs.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$CURRENT_ONLY" == "true" ]]; then
+            ref="refs/heads/$UPSTREAM_BRANCH"
+            remote_head="$(git ls-remote "$UPSTREAM_URL" "$ref" | awk '{print $1}')"
+            if [[ -z "$remote_head" ]]; then
+              echo "Skipping Alpha publication because $ref no longer exists."
+              exit 0
+            fi
+            if [[ "$remote_head" != "$RUNTIME_COMMIT" && "${GITHUB_EVENT_NAME}" != "push" ]]; then
+              echo "Skipping Alpha publication for superseded runtime commit $RUNTIME_COMMIT."
+              exit 0
+            fi
+          fi
+
+          id="$RELEASE_ID"
+          tag="linux-runtime-$id"
+          source_repo="${UPSTREAM_URL%.git}"
+          assets=(
+            "$OUT_DIR/reims-runtime-linux-x64-$id.tar.zst"
+            "$OUT_DIR/reims-runtime-linux-src-$id.tar.zst"
+            "$OUT_DIR/reims-runtime-linux-symbols-$id.tar.zst"
+            "$OUT_DIR/SHA256SUMS.txt"
+          )
+
+          notes="$(cat <<EOF
+          **Alpha** Linux x86-64 portable \`reims-vgpu\` runtime (\`$id\`), built inside Ubuntu 22.04 LTS (glibc 2.35) from [the Reims vGPU fork@$SHORT_COMMIT]($source_repo/commit/$RUNTIME_COMMIT).
+
+          Preview for Linux x86-64 KVM hosts. Stable promotion requires real-host KVM + Vulkan smoke testing and human approval.
+
+          - \`reims-runtime-linux-x64-$id.tar.zst\`: Self-contained portable runtime (\`reims-ctl\`, \`reims-util\`, \`qemu-system-x86_64\`, \`qemu-img\`, \`reims-vgpu-compile\`, OVMF firmware, and non-driver shared libraries)
+          - \`reims-runtime-linux-src-$id.tar.zst\`: Complete corresponding source code (upstream git trees, Meson subprojects, and \`ubuntu-sources/\` Debian source packages for all bundled copyleft libraries)
+          - \`reims-runtime-linux-symbols-$id.tar.zst\`: Detached GNU \`.debug\` symbol files
+
+          Packaging commit: \`$GITHUB_SHA\`
+          Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          EOF
+          )"
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$RUNTIME_COMMIT" \
+              --prerelease \
+              --latest=false \
+              --title "Portable Linux Runtime $tag (alpha)" \
+              --notes "$notes"
+          fi

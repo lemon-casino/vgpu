@@ -6,6 +6,8 @@ on:
     paths-ignore:
       - "packaging/windows-runtime/**"
       - "packaging/windows-virtio/**"
+      - "packaging/linux-runtime/**"
+      - "packaging/linux-virtio/**"
       - ".github/workflows/**"
       - "docs/**"
       - "*.md"
@@ -27,5 +29,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           gh workflow run runtime-preview.yml --repo "$GITHUB_REPOSITORY" --ref master \
+            -f upstream_commit="$GITHUB_SHA" -f publish=true -f supersede=true
+          gh workflow run runtime-linux-preview.yml --repo "$GITHUB_REPOSITORY" --ref master \
             -f upstream_commit="$GITHUB_SHA" -f publish=true -f supersede=true
