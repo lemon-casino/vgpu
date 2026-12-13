@@ -223,26 +223,77 @@ grep -Eq "^${SRC_NAME}/ubuntu-sources/" <<<"$src_members" || die "source archive
 pass "source archive is valid and contains upstream git trees + ubuntu-sources/"
 
 # ── 5. Verify RPATH / ldd resolution (no LD_LIBRARY_PATH) ────────────────────
-for elf in "$ROOT/qemu/bin/qemu-system-x86_64" "$ROOT/qemu/bin/qemu-img" "$ROOT/bin/reims-ctl" "$ROOT/bin/reims-util"; do
+for elf in \
+  "$ROOT/qemu/bin/qemu-system-x86_64" \
+  "$ROOT/qemu/bin/qemu-img" \
+  "$ROOT/qemu/bin/reims-vgpu-compile" \
+  "$ROOT/bin/reims-ctl" \
+  "$ROOT/bin/reims-util"
+do
   ldd_out="$(env -u LD_LIBRARY_PATH ldd "$elf")"
   if grep -Fq "not found" <<<"$ldd_out"; then
     die "missing shared library dependency in $(basename "$elf"):\n$ldd_out"
   fi
 done
 
-qemu_ldd="$(env -u LD_LIBRARY_PATH ldd "$ROOT/qemu/bin/qemu-system-x86_64")"
 shopt -s nullglob
 for bundled_so in "$ROOT/qemu/lib"/*.so*; do
-  so_base="$(basename "$bundled_so")"
-  if grep -Eq "^[[:space:]]*${so_base}[[:space:]]+=>" <<<"$qemu_ldd"; then
-    if ! grep -Fq "$ROOT/qemu/lib/$so_base" <<<"$qemu_ldd" && \
-       ! grep -Fq "$ROOT/qemu/bin/../lib/$so_base" <<<"$qemu_ldd"; then
-      die "qemu-system-x86_64 resolved $so_base outside bundle qemu/lib:\n$qemu_ldd"
-    fi
+  so_ldd="$(env -u LD_LIBRARY_PATH ldd "$bundled_so")"
+  if grep -Fq "not found" <<<"$so_ldd"; then
+    die "missing shared library dependency in bundled $(basename "$bundled_so"):\n$so_ldd"
   fi
 done
 shopt -u nullglob
-pass "ldd resolves all bundled qemu/lib/*.so* via \$ORIGIN/../lib RPATH"
+
+# Every direct DT_NEEDED library of qemu-system-x86_64 that is shipped in qemu/lib/
+# must resolve inside the bundle via DT_RUNPATH ($ORIGIN/../lib). Transitive libraries
+# that an unbundled host library (e.g. libgtk-3 -> libfreetype -> libbz2.so.1.0) loads
+# earlier in ld.so's breadth-first order may legitimately come from the host first.
+readarray -t DIRECT_NEEDED < <(python3 - "$ROOT/qemu/bin/qemu-system-x86_64" <<'PY'
+import pathlib, struct, sys
+
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    sys.exit("expected 64-bit little-endian ELF for qemu-system-x86_64")
+e_shoff = struct.unpack_from("<Q", data, 40)[0]
+e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+sections = [
+    struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize)
+    for i in range(e_shnum)
+]
+for sh in sections:
+    sh_type, sh_offset, sh_size, sh_link = sh[1], sh[4], sh[5], sh[6]
+    if sh_type == 6 and 0 <= sh_link < len(sections):  # SHT_DYNAMIC
+        str_sh = sections[sh_link]
+        dynstr = data[str_sh[4] : str_sh[4] + str_sh[5]]
+        for off in range(0, sh_size, 16):
+            if off + 16 > sh_size:
+                break
+            d_tag, d_val = struct.unpack_from("<QQ", data, sh_offset + off)
+            if d_tag == 0:
+                break
+            if d_tag == 1 and d_val < len(dynstr):  # DT_NEEDED
+                end = dynstr.find(b"\x00", d_val)
+                name = dynstr[d_val : (end if end != -1 else len(dynstr))].decode("utf-8", "replace")
+                if name:
+                    print(name)
+PY
+)
+((${#DIRECT_NEEDED[@]} > 0)) || die "could not parse direct DT_NEEDED entries from qemu-system-x86_64"
+
+qemu_ldd="$(env -u LD_LIBRARY_PATH ldd "$ROOT/qemu/bin/qemu-system-x86_64")"
+checked_direct_bundled=0
+for so_base in "${DIRECT_NEEDED[@]}"; do
+  if [[ -f "$ROOT/qemu/lib/$so_base" ]]; then
+    if ! grep -Fq "$ROOT/qemu/lib/$so_base" <<<"$qemu_ldd" && \
+       ! grep -Fq "$ROOT/qemu/bin/../lib/$so_base" <<<"$qemu_ldd"; then
+      die "qemu-system-x86_64 resolved direct bundled dependency $so_base outside bundle qemu/lib:\n$qemu_ldd"
+    fi
+    checked_direct_bundled=$((checked_direct_bundled + 1))
+  fi
+done
+((checked_direct_bundled > 0)) || die "verified 0 direct bundled shared libraries on qemu-system-x86_64"
+pass "ldd resolves all $checked_direct_bundled direct bundled dependencies via \$ORIGIN/../lib RPATH (zero missing libs)"
 
 # ── 6. Clean-PATH functional smoke checks ────────────────────────────────────
 CLEAN_ENV=(env -i HOME="$WORK" TMPDIR="$WORK" PATH="/usr/bin:/bin")
