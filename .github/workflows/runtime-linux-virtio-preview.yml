@@ -159,9 +159,17 @@ jobs:
             git -C /work/src/virglrenderer apply --verbose "$p"
           done
 
+          cat > /work/virgl-native.ini <<'INI_EOF'
+          [binaries]
+          python = '/usr/bin/python3.12'
+          python3 = '/usr/bin/python3.12'
+          INI_EOF
+          /usr/bin/python3.12 -c "import yaml"
+
           (
             cd /work/src/virglrenderer
-            meson setup builddir --prefix=/usr/local --libdir=lib --buildtype=release \
+            meson setup builddir --native-file /work/virgl-native.ini \
+              --prefix=/usr/local --libdir=lib --buildtype=release \
               -Dvenus=true -Dtests=false
             ninja -C builddir
             ninja -C builddir install
