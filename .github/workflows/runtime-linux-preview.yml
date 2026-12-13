@@ -140,7 +140,7 @@ jobs:
             build-essential git curl ca-certificates pkg-config \
             python3 python3-venv python3-yaml python3-distlib python3-packaging \
             python3.12 python3.12-venv python3.12-dev \
-            ninja-build flex bison bzip2 xz-utils cmake binutils clang \
+            ninja-build flex bison bzip2 xz-utils cmake binutils \
             patchelf zstd dpkg-dev \
             libglib2.0-dev libpixman-1-dev libslirp-dev zlib1g-dev libzstd-dev libpng-dev \
             libfdt-dev libaio-dev liburing-dev \
@@ -156,6 +156,8 @@ jobs:
             libdbus-1-dev libudev-dev libgtk-3-dev
 
           git config --global --add safe.directory '*'
+          # Ensure no old system LLVMgold.so BFD plugin intercepts GNU ld/nm/objcopy/ar on Rust 1.98 (LLVM 20+) objects.
+          rm -f /usr/lib/bfd-plugins/LLVMgold.so /usr/lib/*/bfd-plugins/LLVMgold.so 2>/dev/null || true
 
           curl -sSfL https://bootstrap.pypa.io/get-pip.py | python3.12 -
           # Note: QEMU's mkvenv.py calls distlib.version.LegacyMatcher, which was removed in distlib 0.4.0.
