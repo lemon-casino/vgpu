@@ -73,7 +73,6 @@ jobs:
           cat > "$RUNNER_TEMP/docker-build-linux-virtio.sh" <<'DOCKER_EOF'
           set -euo pipefail
           trap 'chown -R "$HOST_UID:$HOST_GID" /work/out 2>/dev/null || true' EXIT
-          git config --global --add safe.directory '*'
 
           export DEBIAN_FRONTEND=noninteractive
           sed -i 's/^# *deb-src /deb-src /' /etc/apt/sources.list
@@ -106,8 +105,11 @@ jobs:
             libspice-protocol-dev \
             libgnutls28-dev libgcrypt20-dev
 
-          curl -sSfL https://bootstrap.pypa.io/get-pip.py | \
-            python3.12 - 'pip>=24,<25.2' 'distlib>=0.3.8' 'packaging>=24' 'setuptools>=68' 'wheel>=0.42' 'meson>=1.6,<2' 'pyyaml>=6'
+          git config --global --add safe.directory '*'
+
+          curl -sSfL https://bootstrap.pypa.io/get-pip.py | python3.12 -
+          python3.12 -m pip install --upgrade \
+            'pip>=24,<25.2' 'distlib>=0.3.8' 'packaging>=24' 'setuptools>=68' 'wheel>=0.42' 'meson>=1.6,<2' 'pyyaml>=6'
 
           mkdir -p /work/src
           # 1. Fetch & build virglrenderer with Vulkan Venus enabled.
